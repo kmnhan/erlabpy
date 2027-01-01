@@ -124,9 +124,6 @@ if typing.TYPE_CHECKING:
 _manager_instance: ImageToolManager | None = None
 """Reference to the running manager instance."""
 
-_always_use_socket: bool = False
-"""Internal flag to use sockets within same process for test coverage."""
-
 _STARTUP_FORWARD_TIMEOUT_MS = 1500
 _STARTUP_TARGET_NEW: typing.Literal["new"] = "new"
 _STARTUP_TARGET_CANCEL: typing.Literal["cancel"] = "cancel"

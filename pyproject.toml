@@ -255,7 +255,8 @@ markers = [
   "serial: tests with legacy process-isolation risk",
 ]
 minversion = "9.0"
-pythonpath = ["src"]
+# Private fit workers also import models defined by the test suite.
+pythonpath = ["src", "."]
 strict_xfail = true
 testpaths = ["tests"]
 qt_log_level_fail = "CRITICAL"
@@ -353,6 +354,12 @@ exclude = ["*.ipynb"]
 pydocstyle.convention = "numpy"
 flake8-builtins.allowed-modules = ["array", "io"]
 isort.split-on-trailing-comma = false
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"xarray.set_options" = { msg = "Xarray options affect every thread. Use explicit arguments or ExecutionSettings.run." }
+
+[tool.ruff.lint.per-file-ignores]
+"!src/**" = ["TID251"]  # Tests and probes exercise different ambient options.
 
 [tool.ruff.format]
 quote-style = "double"

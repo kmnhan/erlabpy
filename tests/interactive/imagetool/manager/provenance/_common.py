@@ -5,7 +5,6 @@ import types
 import typing
 from collections.abc import Callable, Sequence
 
-import lmfit
 import numpy as np
 import pytest
 import xarray as xr
@@ -15,27 +14,37 @@ import erlab
 import erlab.interactive.imagetool.dialogs as imagetool_dialogs
 import erlab.interactive.imagetool.manager._details_panel as manager_details_panel
 import erlab.interactive.utils
-from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
-from erlab.interactive._fit2d import Fit2DTool
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._load_source import _register_local_callable_loader
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._execution import InputPlan
+from erlab._provenance._files import _register_local_callable_loader
+from erlab._provenance._model import (
     FileLoadSource,
     FileReplayCall,
     ReplayStep,
     ScriptInput,
+    ScriptInputDataRole,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
     file_load,
     full_data,
+    recipe,
+    script,
 )
+from erlab._provenance._records import DisplayFilter
+from erlab._provenance._revisions import _ProvenanceRevisionStore
+from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.dialogs import SelectionDialog
-from erlab.interactive.imagetool.manager._lineage import _InputResolutionPlan
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
-from erlab.interactive.imagetool.manager._widgets import _ProvenanceReplayResult
+from tests.interactive.imagetool.manager.helpers import (
+    legacy_script_inputs,
+    select_tools,
+)
+from tests.interactive.imagetool.manager.workspace._support import (
+    _save_legacy_generation,
+)
 
 _register_local_callable_loader(xr.load_dataarray)
 
@@ -56,6 +65,51 @@ def _authorize_local_edit(
 ):
     del edited_entries
     yield _authorize_execution(entries)
+
+
+def _reopen_history(sender, result, workspace, *, schema7=False):
+    """Reopen the saved selection, preserving the displayed data and its history."""
+    sender.get_imagetool(result).hide()
+    controller = sender._workspace_controller
+    if schema7:
+        _save_legacy_generation(sender, workspace)
+    else:
+        controller.saving._save_workspace_document(workspace)
+    assert controller.loading._load_workspace_file(
+        workspace, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    node = sender._node_for_target(result)
+    sender.tree_view.clearSelection()
+    select_tools(sender, [node.index])
+    sender._update_info()
+    return node
+
+
+def _legacy_two_input_spec(
+    manager,
+    targets: Sequence[int | str],
+    operation: ToolProvenanceOperation,
+    *,
+    active_name: str,
+    input_names: tuple[str, str],
+    detached_input_uid: str | None = None,
+    data_role: ScriptInputDataRole = "displayed",
+) -> ToolProvenanceSpec:
+    """Construct a saved Shift or interpolation from before graph submission."""
+    (slot,) = operation.input_slots()
+    return recipe(
+        ReplayStep(operation=operation, input_bindings={slot: input_names[1]}),
+        start_label=operation.derivation_label(),
+        active_name=active_name,
+        script_inputs=legacy_script_inputs(
+            manager,
+            targets,
+            detached_input_uid=detached_input_uid,
+            data_role=data_role,
+            input_names=input_names,
+        ),
+        primary_input=input_names[0],
+    )
 
 
 def _manager_provenance_file_spec(path: pathlib.Path):
@@ -79,22 +133,25 @@ def _manager_provenance_file_spec(path: pathlib.Path):
 def _manager_replay_file_spec(
     path: pathlib.Path,
     *operations: ToolProvenanceOperation,
+    chunks: dict[str, int] | None = None,
 ) -> ToolProvenanceSpec:
+    loader = "xarray.load_dataarray" if chunks is None else "xarray.open_dataarray"
+    kwargs: dict[str, object] = {"engine": "h5netcdf"}
+    if chunks is not None:
+        kwargs["chunks"] = chunks
+    arguments = ", ".join(f"{key}={value!r}" for key, value in kwargs.items())
     spec = file_load(
         start_label=f"Load data from file {path.name!r}",
-        seed_code=(
-            "import xarray\n\n"
-            f"derived = xarray.load_dataarray({str(path)!r}, engine='h5netcdf')"
-        ),
+        seed_code=(f"import xarray\n\nderived = {loader}({str(path)!r}, {arguments})"),
         file_load_source=FileLoadSource(
             path=str(path),
             loader_label="Load Function",
-            loader_text="xarray.load_dataarray",
-            kwargs_text="engine='h5netcdf'",
+            loader_text=loader,
+            kwargs_text=arguments,
             replay_call=FileReplayCall(
                 kind="callable",
-                target="xarray.load_dataarray",
-                kwargs={"engine": "h5netcdf"},
+                target=loader,
+                kwargs=kwargs,
                 selected_index=0,
             ),
         ),
@@ -188,16 +245,14 @@ def _set_provenance_steps_clipboard(
             "version": (
                 manager_details_panel._PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION
             ),
-            "provenance_spec": {
-                "kind": "script",
-                "start_label": "Apply selected provenance steps",
-                "active_name": active_name,
-                "steps": [
-                    ReplayStep(operation=operation).model_dump(mode="json")
-                    for operation in operations
-                ],
-            },
-            "source_manager_id": None,
+            "selection": manager_details_panel.SelectedSteps.from_program(
+                script(
+                    *operations,
+                    start_label="Apply selected provenance steps",
+                    active_name=active_name,
+                )
+            ).model_dump(mode="json"),
+            "source_graph_id": None,
         },
         separators=(",", ":"),
     )
@@ -207,34 +262,6 @@ def _set_provenance_steps_clipboard(
         payload_text.encode("utf-8"),
     )
     QtWidgets.QApplication.clipboard().setMimeData(mime_data)
-
-
-def _fit2d_param_result_dataset(
-    model: lmfit.Model, params: lmfit.Parameters
-) -> xr.Dataset:
-    params = params.copy()
-    result = lmfit.model.ModelResult(
-        model,
-        params,
-        data=np.zeros(3),
-        fcn_args=(np.arange(3, dtype=float),),
-        max_nfev=1,
-    )
-    result.params = params.copy()
-    result.nfev = 1
-    return xr.Dataset({"modelfit_results": xr.DataArray(result, dims=())})
-
-
-def _seed_fit2d_param_results(
-    child: Fit2DTool, params_list: list[lmfit.Parameters]
-) -> None:
-    child._params_full = [params.copy() for params in params_list]
-    child._result_ds_full = [
-        _fit2d_param_result_dataset(child._model, params) for params in params_list
-    ]
-    child._fit_is_current = True
-    child._update_full_fit_saveable()
-    child._update_param_plot_options()
 
 
 def _fake_edit_controller(
@@ -252,10 +279,13 @@ def _fake_edit_controller(
     if metadata_uid is None:
         metadata_uid = "node" if node is not None else None
 
-    def _parent_node(_node: typing.Any) -> typing.Any:
+    def image_source() -> typing.Any:
         if parent is None:
-            raise RuntimeError("missing parent")
+            raise RuntimeError("missing image source")
         return parent
+
+    for current in graph_nodes.values():
+        current.image_source = image_source
 
     revisions = _ProvenanceRevisionStore()
 
@@ -264,7 +294,7 @@ def _fake_edit_controller(
         *,
         target_node_uid: str | None = None,
         **kwargs: typing.Any,
-    ) -> _InputResolutionPlan:
+    ) -> InputPlan:
         reason = (
             None
             if script_input_unavailable_reason is None
@@ -272,42 +302,30 @@ def _fake_edit_controller(
                 inputs, target_node_uid=target_node_uid, **kwargs
             )
         )
-        return _InputResolutionPlan(
-            target_node_uid, tuple(inputs), (), frozenset(), reason
-        )
+        return InputPlan(tuple(inputs), (), frozenset(), reason, {})
 
     lineage_controller = types.SimpleNamespace(
+        _file_load_source_unavailable_reason=lambda _spec, _label: None,
         _has_recorded_script_input=lambda item: (
             item.revision_id is not None and revisions.has_data(item.revision_id)
-        ),
-        _input_resolution_plan=input_resolution_plan,
-        _rebuild_script_provenance=lambda spec, **_kwargs: _ProvenanceReplayResult(
-            data=xr.DataArray([1.0], dims=("x",)),
-            provenance_spec=spec,
-        ),
-        _apply_provenance=lambda spec, data, **kwargs: spec.apply(
-            data,
-            authorization=kwargs.get("authorization"),
-        ),
-        _authorize_provenance_execution=(
-            lambda entries, **_kwargs: _authorize_execution(entries)
         ),
     )
     manager = QtWidgets.QWidget()
     manager.__dict__.update(
         _metadata_node_uid=metadata_uid,
+        _operations=_ManagedOperations(typing.cast("typing.Any", manager), revisions),
         _provenance_revisions=revisions,
         _tool_graph=types.SimpleNamespace(nodes=graph_nodes),
         _selected_imagetool_targets=lambda: selected_targets,
         _node_for_target=lambda target: graph_nodes[target],
-        _parent_node=_parent_node,
         _available_file_loaders=erlab.interactive.utils.file_loaders,
         _extensions=types.SimpleNamespace(
+            capability_status=lambda _script, _digest, _kind, _name: "ready",
             replay_loader=lambda *_args, **_kwargs: pytest.fail(
                 "built-in provenance must not use extension loader execution"
             ),
             execution=types.SimpleNamespace(
-                run_operation=lambda *_args, **_kwargs: pytest.fail(
+                routine_source=lambda *_args, **_kwargs: pytest.fail(
                     "built-in provenance must not use extension execution"
                 ),
                 capture_replay_sources=lambda: contextlib.nullcontext(
@@ -320,6 +338,10 @@ def _fake_edit_controller(
         ),
         _workspace_controller=types.SimpleNamespace(
             local_code_edit=_authorize_local_edit,
+            issue_code_execution_capability=lambda entries, **_kw: _authorize_execution(
+                entries
+            ),
+            local_provenance_change=contextlib.nullcontext,
             saving=types.SimpleNamespace(
                 _workspace_node_path_for_node=lambda current: f"nodes/{current.uid}"
             ),
@@ -329,6 +351,8 @@ def _fake_edit_controller(
         _workspace_ui_refresh_context=contextlib.nullcontext,
         _sigDataReplaced=types.SimpleNamespace(emit=lambda: None),
     )
+    if script_input_unavailable_reason is not None:
+        manager._operations.graph.plan_inputs = input_resolution_plan
     return provenance_edit_controller._ProvenanceEditController(
         typing.cast("typing.Any", manager)
     )
@@ -341,8 +365,8 @@ def _fake_edit_node(
     display_text: str = "Node",
     source_spec: ToolProvenanceSpec | None = None,
     source_display_spec: ToolProvenanceSpec | None = None,
-    parent_uid: str | None = None,
-    active_filter: ToolProvenanceOperation | None = None,
+    image_source_uid: str | None = None,
+    active_filter: DisplayFilter | None = None,
 ) -> types.SimpleNamespace:
     node = types.SimpleNamespace(
         uid=uid,
@@ -350,7 +374,8 @@ def _fake_edit_node(
         is_imagetool=True,
         imagetool=object(),
         pending_workspace_memory_payload=None,
-        parent_uid=parent_uid,
+        image_source_uid=image_source_uid,
+        has_source_binding=image_source_uid is not None,
         snapshot_token=f"{uid}-snapshot",
         tool_window=None,
         _derivation_display_rows_cache=None,
@@ -359,22 +384,23 @@ def _fake_edit_node(
         _derivation_display_rows_lineage_generation=(0,),
         provenance_revision=0,
         current_revision_id=None,
-        revision_id_for_role=lambda _role: None,
+        revision_id_for_role=lambda _role, *, rollback=None: None,
         _suspend_snapshot_updates=contextlib.nullcontext,
         replay_source_data=None,
-        has_replay_source=False,
+        persistence_provenance_spec=spec,
         source_spec=source_spec,
         displayed_provenance_spec=spec,
         passive_displayed_provenance_spec=spec,
         displayed_source_spec=source_display_spec,
         source_auto_update=True,
         materialize_pending_workspace_payload=lambda: True,
+        recorded_display_filter=active_filter,
         slicer_area=types.SimpleNamespace(
-            _accepted_filter_provenance_operation=active_filter,
-            _filter_operation_result_for_replacement=lambda data, operation: (
-                operation.apply(data)
-            ),
+            _accepted_filter_provenance_operation=active_filter.operation
+            if active_filter
+            else None,
         ),
     )
-    node.resolved_replay_source_data = lambda: node.replay_source_data
+    node.snapshot_token_for_role = lambda _role: node.snapshot_token
+    node._window_data = lambda _role: node.current_source_data()
     return node

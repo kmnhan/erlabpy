@@ -202,50 +202,123 @@ def test_manager_import_does_not_load_figure_dialog_widgets() -> None:
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+def test_manager_only_requests_calculations() -> None:
+    """Keep recipe construction, execution and operand selection in the graph."""
+    manager = pathlib.Path(erlab.interactive.imagetool.__file__).parent / "manager"
+    forbidden = {
+        "_Evaluation",
+        "_NativeProgram",
+        "_ProgramBuilder",
+        "_PythonStep",
+        "_evaluate_steps",
+        "_read_program",
+        "_run_python",
+        "_Publication",
+        "Recipe",
+        "PendingRecipe",
+        "CallOperation",
+        "AssignmentOperation",
+        "LegacyInput",
+        "EarlierStep",
+        "_replay",
+        "replay_script_provenance",
+        "replay_file_provenance",
+        "replay_with_inputs",
+        "resolve_script_inputs",
+        "script_input_declarations",
+        "plan_inputs",
+        "selected_steps_spec",
+        "full_data",
+        "script",
+        "_emit_recorded_lineage",
+    }
+    # The UI can read these records for presentation. It cannot build new ones.
+    constructors = {
+        "Follow",
+        "Pin",
+        "Application",
+        "ToolInput",
+        "DeclaredInput",
+        "InputOrigin",
+        "DataRevision",
+        "DisplayFilter",
+        "FileLoad",
+        "CheckpointStep",
+        "ReplayStep",
+    }
+    violations = []
+    for path in manager.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        calls = constructors | forbidden | {"apply", "apply_with_inputs", "evaluate"}
+        for node in ast.walk(tree):
+            # Only the window adapter reads a physical frame. Other consumers
+            # request its accepted value even when the display lags behind.
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "displayed_data"
+                and path != manager / "_wrapper.py"
+            ):
+                violations.append((path.name, node.lineno, node.attr))
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "erlab._provenance"
+            ):
+                for item in node.names:
+                    if item.name in forbidden:
+                        violations.append((path.name, node.lineno, item.name))
+                    if item.name in constructors and item.asname:
+                        calls.add(item.asname)
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    name = node.func.attr
+                else:
+                    continue
+                if name in calls:
+                    violations.append((path.name, node.lineno, name))
+    assert not violations
+
+
 def test_provenance_layers_load_in_one_direction() -> None:
     code = textwrap.dedent(
         """
-        import importlib.util
+        import importlib
+        import pkgutil
         import sys
 
-        from erlab.interactive.imagetool._provenance import _model
+        import erlab._provenance as provenance
+        from erlab._provenance import _model
 
-        prefix = "erlab.interactive.imagetool._provenance"
-        assert f"{prefix}._code" in sys.modules
-        assert f"{prefix}._graph" not in sys.modules
-        assert f"{prefix}._execution" not in sys.modules
-        assert f"{prefix}._operations" not in sys.modules
-        assert "qtpy.QtWidgets" not in sys.modules
-        assert "pyqtgraph" not in sys.modules
+        assert "erlab._provenance._code" in sys.modules
+        assert "erlab._provenance._operations" not in sys.modules
+        assert "erlab._provenance._replay" not in sys.modules
 
         operation = _model.parse_tool_provenance_operation(
             {"op": "rename", "name": "renamed"}
         )
         assert operation.name == "renamed"
-        assert f"{prefix}._operations" in sys.modules
-        assert f"{prefix}._graph" not in sys.modules
-        assert f"{prefix}._execution" not in sys.modules
+        assert "erlab._provenance._operations" in sys.modules
+        assert "erlab._provenance._replay" not in sys.modules
 
-        assert importlib.util.find_spec(
-            "erlab.interactive.imagetool._provenance_framework"
-        ) is None
-        assert importlib.util.find_spec(
-            "erlab.interactive.imagetool._replay_graph"
-        ) is None
+        # Include optional paths such as migration and file-backed operations.
+        prefix = provenance.__name__ + "."
+        for module in pkgutil.walk_packages(provenance.__path__, prefix):
+            importlib.import_module(module.name)
+        host = {"erlab.interactive", "qtpy", "PyQt6", "PySide6", "pyqtgraph"}
+        assert host.isdisjoint(sys.modules)
         """
     )
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_interactive_utils_does_not_load_imagetool_provenance() -> None:
+def test_interactive_utils_does_not_load_provenance_execution() -> None:
     code = textwrap.dedent(
         """
         import sys
 
         import erlab.interactive.utils
 
-        prefix = "erlab.interactive.imagetool._provenance"
-        assert not any(name.startswith(prefix) for name in sys.modules)
+        assert "erlab._provenance._execution" not in sys.modules
         """
     )
     subprocess.run([sys.executable, "-c", code], check=True)

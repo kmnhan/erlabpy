@@ -21,6 +21,19 @@ import erlab.interactive._figurecomposer._defaults as figurecomposer_defaults
 import erlab.interactive._figurecomposer._rendering as figurecomposer_rendering
 import erlab.interactive._figurecomposer._ui._tick_params as figurecomposer_tick_params
 import erlab.interactive._stylesheets
+from erlab._provenance._model import (
+    FileLoadSource,
+    FileReplayCall,
+    ScriptInput,
+    ToolProvenanceSpec,
+    file_load,
+    script,
+)
+from erlab._provenance._replay import (
+    ReplayGraphError,
+    compile_replay_graph,
+    emit_replay_code,
+)
 from erlab.interactive._figurecomposer import (
     FigureComposerTool,
     FigureMethodFamily,
@@ -36,19 +49,6 @@ from erlab.interactive._figurecomposer._ui import (
 from erlab.interactive._options import options
 from erlab.interactive._options.schema import FigureOptions
 from erlab.interactive._widgets import _Separator
-from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraphError,
-    compile_replay_graph,
-    emit_replay_code,
-)
-from erlab.interactive.imagetool._provenance._model import (
-    FileLoadSource,
-    FileReplayCall,
-    ScriptInput,
-    ToolProvenanceSpec,
-    file_load,
-    script,
-)
 from erlab.io.exampledata import generate_hvdep_cuts
 from tests._qt_helpers import InMemoryClipboard
 
@@ -103,6 +103,15 @@ def _delete_test_widgets(*widgets: QtWidgets.QWidget | None) -> None:
         None, int(QtCore.QEvent.Type.DeferredDelete.value)
     )
     QtWidgets.QApplication.processEvents()
+
+
+def _fit_current_curve(qtbot, tool) -> xr.Dataset:
+    with qtbot.waitSignal(tool.sigFitFinished, timeout=10000):
+        assert tool._run_fit()
+    qtbot.wait_until(lambda: not tool._fit_running(), timeout=10000)
+    result = tool._last_result_ds
+    assert np.isfinite(result.modelfit_best_fit).any()
+    return result
 
 
 def _materialized_figure_tool(

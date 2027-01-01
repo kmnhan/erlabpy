@@ -1637,19 +1637,18 @@ class MomentumAccessor(ERLabDataArrayAccessor):
             t_start = time.perf_counter()
 
         def apply(data, interpolation):
-            return xr.apply_ufunc(
-                remap,
+            args = [
                 data,
                 *(points[d].variable for d in axes),
                 *(queries[d].set_dims(sizes) for d in input_dims if d in queries),
+            ]
+            core_dims = [input_dims, *axes.values(), *([output_dims] * len(queries))]
+            return erlab.utils.array._apply_parallel_ufunc(
+                remap,
+                *args,
                 kwargs={"method": interpolation},
                 vectorize=source.ndim > len(input_dims),
-                dask="parallelized",
-                input_core_dims=[
-                    input_dims,
-                    *axes.values(),
-                    *([output_dims] * len(queries)),
-                ],
+                input_core_dims=core_dims,
                 output_core_dims=[output_dims],
                 dask_gufunc_kwargs={
                     "output_sizes": dict(zip(output_dims, shape, strict=True))
@@ -2069,7 +2068,7 @@ class MomentumAccessor(ERLabDataArrayAccessor):
                 {d: self._obj.sizes[d] for d in plane if d not in value.dims}
             )
 
-        kz_root = xr.apply_ufunc(
+        kz_root = erlab.utils.array._apply_parallel_ufunc(
             functools.partial(
                 _solve_hv_to_kz_roots_2d,
                 inner_potential=self.inner_potential,
@@ -2083,7 +2082,6 @@ class MomentumAccessor(ERLabDataArrayAccessor):
             input_core_dims=[("kz",), plane, plane, (self.slit_axis,), ()],
             output_core_dims=[(self.slit_axis,)],
             vectorize=True,
-            dask="parallelized",
             dask_gufunc_kwargs={"output_sizes": {self.slit_axis: slit_coord.size}},
             output_dtypes=[np.float64],
         )

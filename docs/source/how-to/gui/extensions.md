@@ -39,7 +39,8 @@ def gaussian_convolution(
 ```
 
 The first parameter receives the selected ImageTool data. Manager creates controls for
-`sigma` and `mode`. It opens the returned array in a new ImageTool.
+`sigma` and `mode`. It opens the returned array in a new ImageTool. The Gaussian
+standard deviation `sigma` is in the coordinate units of each dimension.
 
 Call the decorated function directly with an existing {class}`~xarray.DataArray` named
 `data`:
@@ -75,7 +76,8 @@ def normalize_data(data: xr.DataArray) -> xr.DataArray:
 ```
 
 This example keeps the capability ID `normalize` after the function is renamed to
-`normalize_data`.
+`normalize_data`. To repeat an earlier calculation, you also need the exact script
+version that produced it.
 
 ## Writing a file loader
 
@@ -98,7 +100,7 @@ from erlab.extensions import loader
     extensions=(".txt",),
 )
 def load_lab_text(path: Path, delimiter: str = ",") -> xr.DataArray:
-    values = np.atleast_2d(np.loadtxt(path, delimiter=delimiter))
+    values = np.loadtxt(path, delimiter=delimiter, ndmin=2)
     return xr.DataArray(values, dims=("row", "column"))
 ```
 
@@ -118,41 +120,25 @@ metadata normalization, multiple-file assembly, or reusable loader configuration
 
 ## Adding dependencies
 
-Import a dependency in the extension script as you would in a normal module:
+Install dependencies in the Python environment that starts the Manager,
+then import them in the extension. Put shared modules in an installed
+package. The Manager does not add the script directory to the import path.
 
-```python
-import xarray as xr
-
-from erlab.extensions import routine
-from some_package import do_something
-
-
-@routine(name="Remove background", category="My Lab")
-def remove_background(data: xr.DataArray) -> xr.DataArray:
-    return do_something(data)
-```
-
-Install `some_package` in the environment that starts Manager. If you use the
-standalone Manager, use only bundled packages or {ref}`build a standalone application
-<build-from-source>` that includes the dependency.
-
-Put shared modules in an installed package. Manager does not add the extension script
-directory to the Python import path, so an implicit import from a neighboring file does
-not work.
+For the standalone Manager, use bundled packages or
+{ref}`build a standalone application <build-from-source>` that includes
+the dependency.
 
 (how-to-gui-register-extension)=
 
 ## Registering a script
 
-1. Start ImageTool Manager.
-2. Select {menuselection}`Extensions --> Add Script…`.
-3. Select the `.py` file.
-4. Review the complete source.
-5. Select {guilabel}`OK` to approve and register it.
+1. In the Manager, choose {menuselection}`Extensions --> Add Script…` and
+   select the `.py` file.
+2. Review the whole script before approving it. Python can run code
+   outside the decorated functions when it imports the file.
 
 Each registered script must have a unique file name. Manager compares file names
-without case differences. For example, you cannot register both `gaussian_tools.py`
-and `GAUSSIAN_TOOLS.py`.
+without case differences.
 
 ## Running an analysis routine
 
@@ -180,21 +166,19 @@ workflows.
 After you edit a registered script, Manager stops running that changed source until you
 approve it.
 
-1. Select {menuselection}`Extensions --> Manage Extensions`.
-2. Select the script with the {guilabel}`Approval required` state.
-3. Select {guilabel}`Review Update…`.
-4. Review the complete source and select {guilabel}`OK`.
+1. Choose {menuselection}`Extensions --> Manage Extensions`.
+2. Select the script marked {guilabel}`Approval required` and choose
+   {guilabel}`Review Update…`.
+3. Review the source and select {guilabel}`OK` to approve the change.
 
 If validation fails, select {guilabel}`Show Error Details`. Correct the source file,
 then review the update again.
 
 ## Locating a moved script
 
-If Manager reports that a registered script is missing:
-
-1. Select the script in the {guilabel}`Extension Scripts Not Found` dialog.
-2. Select {guilabel}`Locate Script…`.
-3. Select the script at its new location.
+1. In {guilabel}`Extension Scripts Not Found`, select the missing script
+   and choose {guilabel}`Locate Script…`.
+2. Select the script at its new location.
 
 The selected file must have the same file name and the same contents as the approved
 script. To use changed contents, restore the approved file first, then follow the
@@ -218,13 +202,10 @@ approved source.
 
 ## Recovering a script from a workspace
 
-If a workspace contains an embedded copy of an unavailable extension:
-
-1. Select {menuselection}`Extensions --> Workspace Requirements`.
-2. Select the unavailable extension.
-3. Select {guilabel}`Save and Register Script…`.
-4. Review the embedded source.
-5. Save it as a local `.py` file.
+1. Choose {menuselection}`Extensions --> Workspace Requirements`.
+2. Select an unavailable extension with an embedded copy and choose
+   {guilabel}`Save and Register Script…`.
+3. Review the source and save it as a local `.py` file.
 
 Manager registers the saved file and updates the workspace requirement. It never runs
 the embedded source directly.

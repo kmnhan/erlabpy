@@ -202,17 +202,6 @@ def _gridspec_grid_display_names(setup: FigureSubplotsState) -> dict[str, str]:
     return names
 
 
-def _gridspec_axes_subplot_targets(
-    setup: FigureSubplotsState, axes_ids: Iterable[str]
-) -> tuple[tuple[int, int], ...]:
-    root_targets = _gridspec_axes_root_targets(setup)
-    return tuple(
-        dict.fromkeys(
-            cell for axes_id in axes_ids for cell in root_targets.get(axes_id, ())
-        )
-    )
-
-
 def _gridspec_axis_code_names(
     setup: FigureSubplotsState, *, reserved_names: Iterable[str] = ()
 ) -> dict[str, str]:

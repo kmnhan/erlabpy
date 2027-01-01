@@ -848,6 +848,16 @@ def test_denoise_preserves_data_coordinates_and_metadata(image, identity_session
     xr.testing.assert_identical(image, original)
 
 
+def test_denoise_keeps_lazy_auxiliary_coordinates_aligned(image, identity_session):
+    lazy = image.chunk(alpha=2, eV=1)
+    out = era.image.ml.denoise(lazy, resize=(3, 4), tta=False)
+    assert out.chunksizes["alpha"] == (4,)
+    assert out.angle_offset.chunks == ((4,),)
+    assert lazy.angle_offset.chunks == ((2, 2),)
+    assert not identity_session.inputs
+    xr.testing.assert_identical(out.angle_offset.compute(), image.angle_offset)
+
+
 def test_denoise_resizes_coordinates_and_drops_only_affected_auxiliary(
     image, identity_session
 ):
@@ -997,25 +1007,25 @@ def test_denoise_dask_is_lazy_and_matches_eager(
     xr.testing.assert_identical(lazy.compute(scheduler="synchronous"), eager)
 
 
-def test_denoise_dask_computes_only_selected_planes(deferred_image, asymmetric_session):
+@pytest.mark.parametrize("tta", [False, True])
+def test_denoise_dask_computes_only_selected_planes(
+    deferred_image, asymmetric_session, tta
+):
     lazy, eager, reads = deferred_image
-    result = era.image.ml.denoise(lazy, resize=(3, 4), tta=False)
+    # Restored scans can split both image axes at storage chunk boundaries.
+    lazy = lazy.chunk({"eV": 2, "alpha": 2})
+    chunks = lazy.chunks
+    result = era.image.ml.denoise(lazy, resize=(3, 4), tta=tta)
     assert reads == asymmetric_session.loaded_threads == []
+    assert result.chunksizes["beta"] == lazy.chunksizes["beta"]
+    assert lazy.chunks == chunks
 
     selected = result.isel(beta=1).compute(scheduler="synchronous")
 
     assert reads == [1]
-    assert len(asymmetric_session.inputs) == 1
-    expected = era.image.ml.denoise(eager.isel(beta=1), resize=(3, 4), tta=False)
+    assert len(asymmetric_session.inputs) == (8 if tta else 1)
+    expected = era.image.ml.denoise(eager.isel(beta=1), resize=(3, 4), tta=tta)
     xr.testing.assert_identical(selected, expected)
-
-
-@pytest.mark.parametrize("dim", ["eV", "alpha"])
-def test_denoise_dask_requires_single_core_chunks(image, identity_session, dim):
-    lazy = image.chunk({dim: 1}).transpose("alpha", "eV")
-    with pytest.raises(ValueError, match=dim):
-        era.image.ml.denoise(lazy, resize=(3, 4), tta=False)
-    assert identity_session.inputs == identity_session.loaded_threads == []
 
 
 @pytest.mark.parametrize("lazy", [False, True])

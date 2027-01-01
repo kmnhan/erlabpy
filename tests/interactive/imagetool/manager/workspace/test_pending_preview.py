@@ -21,9 +21,9 @@ import erlab.interactive.imagetool.manager._workspace._pending as workspace_pend
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.imagetool.plot_items as imagetool_plot_items
 import erlab.interactive.utils
+from erlab._provenance._model import full_data
 from erlab.interactive import _persistence_constants
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import full_data
 from tests.interactive.imagetool.manager.helpers import select_tools
 from tests.interactive.imagetool.manager.workspace._support import (
     _edit_current_workspace_payload_attrs,
@@ -54,9 +54,6 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
             watched_source_uid="source-uid",
             watched_connected=False,
             source_input_ndim=2,
-            source_spec=full_data(),
-            source_auto_update=True,
-            source_state="stale",
             note="remember this",
         )
         wrapper = manager._tool_graph.root_wrappers[0]
@@ -66,6 +63,8 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
             "0/imagetool",
             payload_attrs={
                 "manager_node_note": "old note",
+                "manager_node_live_source_spec": full_data().model_dump_json(),
+                "manager_node_source_auto_update": True,
                 "manager_node_provenance_spec": "old provenance",
                 "manager_node_watched_workspace_link_id": "old link",
             },
@@ -75,6 +74,7 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
             wrapper
         )
         assert attrs["itool_name"] == "pending-name"
+        assert "manager_node_provenance_spec" not in attrs
         assert attrs["manager_node_note"] == "remember this"
         assert attrs["manager_node_kind"] == "imagetool"
         assert attrs["manager_node_source_input_ndim"] == 2
@@ -84,14 +84,13 @@ def test_pending_workspace_imagetool_attrs_optional_metadata(
         assert attrs["manager_node_watched_source_label"] == "source label"
         assert attrs["manager_node_watched_source_uid"] == "source-uid"
         assert attrs["manager_node_watched_connected"] is False
-        assert attrs["manager_node_live_source_spec"]
-        assert attrs["manager_node_source_state"] == "stale"
-        assert attrs["manager_node_source_auto_update"] is True
+        assert "manager_node_live_source_spec" not in attrs
+        assert "manager_node_source_state" not in attrs
+        assert "manager_node_source_auto_update" not in attrs
 
         wrapper.note = ""
         wrapper.set_watched_binding("watched_data", "watched-uid")
         wrapper.set_source_input_ndim(None)
-        wrapper._source_spec = None
         attrs = manager._workspace_controller.saving._pending_workspace_imagetool_attrs(
             wrapper
         )
@@ -223,7 +222,10 @@ def test_manager_pending_memory_sidebar_shows_metadata_without_materializing(
         assert "Added" not in info_text
         assert "Size " not in info_text
         fields = {field.label: field.value for field in wrapper.metadata_fields}
-        assert fields["Size"] == erlab.utils.formatting.format_nbytes(data.nbytes)
+        assert fields["Size"].startswith(
+            erlab.utils.formatting.format_nbytes(data.nbytes)
+        )
+        assert "In memory" in fields["Size"]
         assert not wrapper._workspace_reference_datasets
         assert wrapper.pending_workspace_memory_payload is not None
 
@@ -308,9 +310,10 @@ def test_pending_workspace_metadata_coord_load_failure_falls_back(
 
     with manager_context() as manager:
         pending_payloads = manager._workspace_controller.loading.pending
-        info, data_size = pending_payloads._pending_workspace_imagetool_info(node)
+        info, size = pending_payloads._pending_workspace_imagetool_info(node)
     assert info is not None
-    assert data_size == data.nbytes
+    assert size is not None
+    assert size.startswith(erlab.utils.formatting.format_nbytes(data.nbytes))
     assert "pending" in info
     assert "float64 [2]" in info
     assert "float64 [3]" in info
@@ -1028,6 +1031,10 @@ def test_pending_toolwindow_metadata_and_preview_helpers(
                 "tool_cls_qualname": b"example.module:Outer.NestedTool",
                 "tool_data_name": b"source_data",
                 "tool_source_state": b"stale",
+                "tool_script_inputs": json.dumps(
+                    [{"name": "data", "node_uid": "scan"}]
+                ),
+                "tool_primary_input": "data",
                 "figure_composer_preview_cache_png": encoded_png,
             },
         )
@@ -1065,6 +1072,11 @@ def test_pending_toolwindow_metadata_and_preview_helpers(
             == "fresh"
         )
 
+        # A stored badge must not override a later graph decision.
+        text = loader.pending._pending_workspace_tool_info_text(node)
+        assert text is not None
+        assert "stale" not in text
+        node._set_source_state("stale")
         text = loader.pending._pending_workspace_tool_info_text(node)
         assert text is not None
         assert "NestedTool" in text
@@ -1229,9 +1241,10 @@ def test_pending_workspace_preview_and_metadata_reader_fallbacks(
             name="pending",
             added_time_display="Today",
         )
-        info, data_size = loader.pending._pending_workspace_imagetool_info(node)
+        info, size = loader.pending._pending_workspace_imagetool_info(node)
         assert info is not None
-        assert data_size == data.nbytes
+        assert size is not None
+        assert size.startswith(erlab.utils.formatting.format_nbytes(data.nbytes))
         assert "pending" in info
         preview = loader.pending._pending_workspace_imagetool_preview_image(node)
         assert preview is not None

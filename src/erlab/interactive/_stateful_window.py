@@ -111,7 +111,7 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
         return contextlib.nullcontext()
 
     @contextlib.contextmanager
-    def _history_transition(self, target_state: M) -> Iterator[None]:
+    def _history_transition(self, target_state: M, *, undo: bool) -> Iterator[None]:
         """Apply one history transition inside the host's mutation boundary."""
         with self._history_suppressed():
             yield
@@ -188,13 +188,17 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
         self._flush_pending_history_changes()
         if not self.undoable:
             return
-        with self._history_transition(self._prev_states[-2]):
+        with self._history_transition(self._prev_states[-2], undo=True):
             self._undo_recorded_state()
         self._update_history_actions()
 
     def _undo_recorded_state(self) -> None:
         self._next_states.append(self._prev_states.pop())
-        self._history_state = self._prev_states[-1]
+        try:
+            self._history_state = self._prev_states[-1]
+        except Exception:
+            self._prev_states.append(self._next_states.pop())
+            raise
 
     @typing.final
     @QtCore.Slot()
@@ -203,14 +207,18 @@ class StatefulWindow(QtWidgets.QMainWindow, typing.Generic[M]):
         self._flush_pending_history_changes()
         if not self.redoable:
             return
-        with self._history_transition(self._next_states[-1]):
+        with self._history_transition(self._next_states[-1], undo=False):
             self._redo_recorded_state()
         self._update_history_actions()
 
     def _redo_recorded_state(self) -> None:
         next_state = self._next_states.pop()
         self._prev_states.append(next_state)
-        self._history_state = next_state
+        try:
+            self._history_state = next_state
+        except Exception:
+            self._next_states.append(self._prev_states.pop())
+            raise
 
     def _register_history_spinboxes(
         self, spins: Iterable[QtWidgets.QAbstractSpinBox]

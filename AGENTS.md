@@ -34,7 +34,7 @@ Read the matching agent instructions. Use contributor guides for setup and APIs.
 | Qt widgets, actions, or Manager behavior | [Qt instructions](.agents/qt.md) |
 | New interactive tools or Manager outputs | [Tool interface and integration](docs/source/contributing/interactive-tools.md) |
 | Copied code or provenance | [Generated-code instructions](.agents/generated-code.md) |
-| Documentation or public API behavior changes | [Documentation instructions](.agents/documentation.md) |
+| Documentation or public API behavior changes | [Documentation instructions](.agents/documentation.md), including [GUI documentation](.agents/documentation.md#gui-documentation) |
 | Loader changes | [Loader guide](docs/source/contributing/loaders.ipynb); set `ERLAB_TEST_DATA_DIR` to a local `erlabpy-data` clone for fixture tests |
 | ImageTool Manager packaging | [.github/workflows/build.yml](.github/workflows/build.yml) for dependencies, platform setup, and the non-editable build sequence |
 

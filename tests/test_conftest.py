@@ -26,6 +26,22 @@ def _load_conftest_module() -> types.ModuleType:
 _CONFTEST = _load_conftest_module()
 
 
+def test_coverage_matrix_runs_each_case_once():
+    groups = _CONFTEST._CI_TEST_GROUPS
+    cases = [f"tests/test_example.py::test_example[{i}]" for i in range(50)]
+    matrix = groups.coverage_matrix()
+    assert {entry["group"] for entry in matrix} == set(groups.COVERAGE_GROUPS)
+    for group in groups.COVERAGE_GROUPS:
+        selected = [
+            nodeid
+            for job in matrix
+            if job["group"] == group
+            for nodeid in cases
+            if groups.shard_for(nodeid, job["total"]) == job["part"]
+        ]
+        assert sorted(selected) == sorted(cases)
+
+
 def test_qt_clipboard_is_process_local_and_resettable() -> None:
     first = _CONFTEST.QtWidgets.QApplication.clipboard()
     assert isinstance(first, _CONFTEST.InMemoryClipboard)
@@ -130,6 +146,7 @@ def test_loadgroup_keeps_hdf5_cache_tests_on_one_worker(tmp_path) -> None:
             from tests import conftest
 
             conftest.REPO_ROOT = Path(__file__).parent
+            pytest_addoption = conftest.pytest_addoption
             pytest_collection_modifyitems = conftest.pytest_collection_modifyitems
             """
         ),

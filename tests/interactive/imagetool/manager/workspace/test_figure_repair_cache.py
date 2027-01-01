@@ -18,6 +18,7 @@ import pytest
 import xarray as xr
 from dask import delayed
 
+import erlab.interactive.imagetool.manager._console as manager_console
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._figure_repair as figure_repair
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
@@ -25,6 +26,7 @@ import erlab.interactive.imagetool.manager._workspace._saving as workspace_savin
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 import erlab.interactive.utils as interactive_utils
+from erlab._provenance._operations import BoxcarFilterOperation
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import FigureComposerTool, FigureSourceState
 from erlab.interactive.imagetool import itool
@@ -32,6 +34,8 @@ from tests.interactive.imagetool.manager.helpers import adopt_workspace_path
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_attrs,
     _current_workspace_payload_path,
+    _request_workspace_save_and_wait,
+    _wait_for_workspace_cleanup,
 )
 
 
@@ -74,7 +78,7 @@ def figure_repair_case(qtbot, monkeypatch, tmp_path, manager_context, request):
     )
     data.coords["x"].attrs["units"] = "degrees"
     captured = data.copy(deep=True)
-    if difference == "values":
+    if difference in {"values", "lazy"}:
         captured.values[0, 0] = -1.0
     elif difference == "attrs":
         captured.attrs["units"] = "normalized"
@@ -94,8 +98,12 @@ def figure_repair_case(qtbot, monkeypatch, tmp_path, manager_context, request):
     with manager_context() as manager:
         sources = []
         for _ in range(2):
+            source = data.copy(deep=True)
+            if difference == "lazy":
+                source = source.chunk({"x": 3})
             index = manager.add_imagetool(
-                itool(data.copy(deep=True), manager=False, execute=False), show=False
+                itool(source, manager=False, execute=False, auto_compute=False),
+                show=False,
             )
             sources.append(manager._node_for_target(index))
         figure = FigureComposerTool.from_sources(
@@ -148,6 +156,25 @@ def figure_repair_case(qtbot, monkeypatch, tmp_path, manager_context, request):
 
 
 @pytest.fixture
+def live_source_buffers(figure_repair_case):
+    buffers = {}
+    for source in figure_repair_case.sources:
+        data = source.data_for_role("displayed")
+        # Each read is a new snapshot of an external producer's current values.
+        buffer = data.values.copy()
+        array = da.from_delayed(
+            delayed(np.copy)(buffer), shape=data.shape, dtype=data.dtype
+        )
+        source.slicer_area.replace_source_data(
+            data.copy(data=array), auto_compute=False
+        )
+        live = source.data_for_role("displayed").data
+        assert isinstance(live, da.Array)
+        buffers[live.name] = buffer
+    return buffers
+
+
+@pytest.fixture
 def repair_counts(monkeypatch, figure_repair_case):
     counts = {"decode": 0, "compare": 0}
     tool_cls = interactive_utils.ToolWindow
@@ -169,6 +196,46 @@ def repair_counts(monkeypatch, figure_repair_case):
     return counts
 
 
+def test_visibility_reuses_a_saved_historical_figure(
+    qtbot, figure_repair_case, monkeypatch
+):
+    case = figure_repair_case
+    manager = case.manager
+    controller = manager._workspace_controller
+    figure_path = f"figures/{case.node.uid}"
+    assert controller.loading._load_workspace_file(
+        case.path, replace=True, associate=True, mark_dirty=False, select=False
+    )
+    source = manager._node_for_target(0)
+    source.show()
+    assert _request_workspace_save_and_wait(qtbot, manager)
+    _wait_for_workspace_cleanup(qtbot, controller)
+
+    # The full save already checked whether the figure could share this source.
+    # Showing or hiding the window cannot change the saved comparison.
+    def unexpected_full_save(*args, **kwargs):
+        pytest.fail("Visibility caused a full workspace save")
+
+    with monkeypatch.context() as context:
+        context.setattr(
+            case.saver, "_workspace_generation_save_snapshot", unexpected_full_save
+        )
+        for change in (source.hide, source.show):
+            change()
+            qtbot.wait_until(lambda: manager.is_workspace_modified)
+            assert _request_workspace_save_and_wait(qtbot, manager)
+            _wait_for_workspace_cleanup(qtbot, controller)
+
+    # A new source can match the historical data. Check again on the next save.
+    source.slicer_area.replace_source_data(case.captured.copy(deep=True))
+    assert _request_workspace_save_and_wait(qtbot, manager)
+    _wait_for_workspace_cleanup(qtbot, controller)
+    attrs = _current_workspace_payload_attrs(case.path, figure_path)
+    refs = FigureComposerTool._saved_tool_data_references_from_metadata(attrs)
+    assert refs[_persistence_constants.SAVED_TOOL_DATA_NAME]["node_uid"] == source.uid
+    assert "second" not in refs
+
+
 def test_unchanged_historical_figure_skips_decode_and_compare(
     figure_repair_case, repair_counts
 ):
@@ -179,17 +246,52 @@ def test_unchanged_historical_figure_skips_decode_and_compare(
     assert repair_counts == first
 
 
+@pytest.mark.parametrize("reopen", [False, True])
+def test_figure_repair_compares_the_saved_display(figure_repair_case, tmp_path, reopen):
+    case = figure_repair_case
+    manager = case.manager
+    uid = case.node.uid
+    for source, size in zip(case.sources, (3, 1), strict=True):
+        source.slicer_area.replace_source_data(case.captured.copy(deep=True))
+        source.slicer_area.apply_filter_operation(
+            BoxcarFilterOperation(size={"x": size})
+        )
+        assert source.data_for_role("displayed").equals(case.captured) == (size == 1)
+        source.hide()
+    if reopen:
+        case.saver._save_workspace_document(case.path)
+        assert manager._workspace_controller.loading._load_workspace_file(
+            case.path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._node_for_target(0).imagetool is None
+    target = tmp_path / "filtered.itws"
+    snapshot = case.saver._workspace_generation_save_snapshot(
+        manager._workspace_state.dirty_generation,
+        fname=target,
+        defer_figure_repairs=True,
+    )
+    try:
+        workspace_saving._prepare_workspace_figure_repairs(snapshot)
+        entry = next(
+            row
+            for row in snapshot.generation_plan.manifest["nodes"]
+            if row["uid"] == uid
+        )
+        attrs = workspace_format._restore_workspace_manifest_attrs(
+            entry["payload_attrs"]
+        )
+        assert set(
+            json.loads(attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR])
+        ) == {"second"}
+    finally:
+        snapshot.close()
+
+
 @pytest.mark.parametrize("save_as", [False, True])
-@pytest.mark.parametrize("emit_signals", [False, True])
-def test_deferred_repair_uses_saved_source_after_in_place_edit(
-    figure_repair_case, tmp_path, save_as, emit_signals
+def test_deferred_repair_uses_saved_source_after_console_edit(
+    figure_repair_case, tmp_path, save_as
 ):
     case = figure_repair_case
-    # Take ownership through the same mutation path as the Manager console.
-    # Later edits can then change the buffer in place instead of detaching it.
-    for source in case.sources:
-        source.slicer_area._set_source_item((0, 0), 0.0)
-    case.saver._save_workspace_document(case.path)
     expected_source = case.sources[0].slicer_area._data.copy(deep=True)
     target = tmp_path / "copy.itws" if save_as else case.path
     snapshot = case.saver._workspace_generation_save_snapshot(
@@ -199,7 +301,8 @@ def test_deferred_repair_uses_saved_source_after_in_place_edit(
     )
     try:
         for source in case.sources:
-            source.slicer_area._set_source_item((0, 0), -1.0, emit_signals=emit_signals)
+            manager_console.ToolNamespace(source)[0, 0] = -1.0
+            xr.testing.assert_identical(source.slicer_area._data, case.captured)
         worker = workspace_saving._WorkspaceSaveWorker(target, snapshot)
         errors = []
         worker.signals.finished.connect(lambda _elapsed, error: errors.append(error))
@@ -322,6 +425,7 @@ def test_pending_source_binding_changes_invalidate_negative_repair(
     assert repair_counts["compare"] > first["compare"]
 
 
+@pytest.mark.parametrize("figure_repair_case", ["lazy"], indirect=True)
 def test_lazy_source_metadata_and_witness_release_workspace_lock(
     figure_repair_case, repair_counts, monkeypatch
 ):
@@ -368,12 +472,7 @@ def test_lazy_source_metadata_and_witness_release_workspace_lock(
         figure_repair._WorkspaceFigureMismatch, "still_differs", witness
     )
     try:
-        for index, source in enumerate(case.sources):
-            source.set_pending_workspace_memory_payload(
-                case.path,
-                _current_workspace_payload_path(case.path, str(index)),
-                _current_workspace_payload_attrs(case.path, str(index)),
-            )
+        for source in case.sources:
             current = source.data_for_role("displayed")
             assert isinstance(current.data, da.Array)
             assert isinstance(current.coords["auxiliary"].data, da.Array)
@@ -415,15 +514,17 @@ def test_metadata_mismatch_is_cached_and_later_matching_source_is_repaired(
     assert repair_counts["compare"] > first["compare"]
 
 
-def test_in_place_values_invalidate_mismatch_witness_without_token_change(
-    figure_repair_case, repair_counts
+def test_live_values_invalidate_mismatch_witness_without_token_change(
+    figure_repair_case, repair_counts, live_source_buffers
 ):
     case = figure_repair_case
     assert case.probe() is None
     first = repair_counts.copy()
+    assert case.probe() is None
+    assert repair_counts == first
     tokens = tuple(source.snapshot_token for source in case.sources)
-    for source in case.sources:
-        source.slicer_area._data.values[0, 0] = case.captured.values[0, 0]
+    for buffer in live_source_buffers.values():
+        buffer[0, 0] = case.captured.values[0, 0]
     assert tuple(source.snapshot_token for source in case.sources) == tokens
     repaired = case.probe()
     assert repaired is not None
@@ -436,22 +537,24 @@ def test_in_place_values_invalidate_mismatch_witness_without_token_change(
 
 @pytest.mark.parametrize("difference", ["attrs_order", "signed_zero"])
 def test_equivalent_metadata_digest_difference_is_not_a_mismatch_proof(
-    figure_repair_case, repair_counts, monkeypatch, difference
+    figure_repair_case, repair_counts, live_source_buffers, monkeypatch, difference
 ):
     case = figure_repair_case
-    tokens = tuple(source.snapshot_token for source in case.sources)
     for source in case.sources:
-        attrs = source.slicer_area._data.attrs
+        data = source.data_for_role("displayed")
         if difference == "attrs_order":
-            source.slicer_area._data.attrs = dict(reversed(tuple(attrs.items())))
+            data.attrs = dict(reversed(tuple(data.attrs.items())))
         else:
-            attrs["zero"] = -0.0
+            data.attrs["zero"] = -0.0
+        source.slicer_area.replace_source_data(data, auto_compute=False)
+        current = source.data_for_role("displayed")
         assert xr.Dataset(attrs=case.captured.attrs).identical(
-            xr.Dataset(attrs=source.slicer_area._data.attrs)
+            xr.Dataset(attrs=current.attrs)
         )
         assert figure_repair.metadata_fingerprint(
             case.captured
-        ) != figure_repair.metadata_fingerprint(source.slicer_area._data)
+        ) != figure_repair.metadata_fingerprint(current)
+    tokens = tuple(source.snapshot_token for source in case.sources)
     original = workspace_storage._workspace_dataset_values_equal
 
     def compare_without_scalar_witness(left, right, **kwargs):
@@ -467,8 +570,8 @@ def test_equivalent_metadata_digest_difference_is_not_a_mismatch_proof(
     first = repair_counts.copy()
     assert case.probe() is None
     assert repair_counts["decode"] > first["decode"]
-    for source in case.sources:
-        source.slicer_area._data.values[0, 0] = case.captured.values[0, 0]
+    for buffer in live_source_buffers.values():
+        buffer[0, 0] = case.captured.values[0, 0]
     assert tuple(source.snapshot_token for source in case.sources) == tokens
     repaired = case.probe()
     assert repaired is not None
@@ -540,14 +643,15 @@ def test_unsupported_metadata_is_compared_again_instead_of_dropped_from_key(
 
 
 def test_source_change_during_comparison_cannot_publish_stale_negative_cache(
-    figure_repair_case, repair_counts, monkeypatch
+    figure_repair_case, repair_counts, live_source_buffers, monkeypatch
 ):
     case = figure_repair_case
+    tokens = tuple(source.snapshot_token for source in case.sources)
     original = case.saver._workspace_figure_arrays_identical
 
     def compare_and_change_source(stored, current, **kwargs):
         result = original(stored, current, **kwargs)
-        current.values[0, 0] = stored.values[0, 0]
+        live_source_buffers[current.data.name][0, 0] = stored.values[0, 0]
         return result
 
     with monkeypatch.context() as context:
@@ -555,6 +659,8 @@ def test_source_change_during_comparison_cannot_publish_stale_negative_cache(
             case.saver, "_workspace_figure_arrays_identical", compare_and_change_source
         )
         assert case.probe() is None
+    assert tuple(source.snapshot_token for source in case.sources) == tokens
+    assert case.node.uid not in case.saver._figure_repair_cache
     first = repair_counts.copy()
     repaired = case.probe()
     assert repaired is not None

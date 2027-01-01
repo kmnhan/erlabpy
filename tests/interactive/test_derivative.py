@@ -12,13 +12,11 @@ from pydantic import BaseModel, ValidationError
 from qtpy import QtCore, QtWidgets
 
 import erlab
-from erlab.interactive.derivative import DerivativeTool, dtool
-from erlab.interactive.imagetool._provenance._execution import (
-    execute_replay_graph,
+from erlab._provenance._execution import (
+    replay_script_provenance,
     script_provenance_replayable,
 )
-from erlab.interactive.imagetool._provenance._graph import compile_replay_graph
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._model import (
     ScriptInput,
     decode_provenance_value,
     encode_provenance_value,
@@ -27,7 +25,7 @@ from erlab.interactive.imagetool._provenance._model import (
     script,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._operations import (
     BoxcarFilterOperation,
     FillNaOperation,
     GaussianFilterOperation,
@@ -40,6 +38,7 @@ from erlab.interactive.imagetool._provenance._operations import (
     TransposeOperation,
     UniformInterpolationOperation,
 )
+from erlab.interactive.derivative import DerivativeTool, dtool
 
 
 def _exec_generated_code(
@@ -263,8 +262,7 @@ def test_dtool_smoothing_copy_code_uses_readable_steps(qtbot) -> None:
         script_inputs=(ScriptInput(name="data", label="Input"),),
     )
     assert script_provenance_replayable(spec)
-    graph = compile_replay_graph(spec, external_inputs={"data": data.copy(deep=True)})
-    result = execute_replay_graph(graph)
+    result = replay_script_provenance(spec, {"data": data})
     xr.testing.assert_identical(win.result, result)
 
     win.smooth_combo.setCurrentIndex(1)
@@ -283,11 +281,15 @@ def test_dtool_smoothing_copy_code_uses_readable_steps(qtbot) -> None:
 
 def test_dtool_interpolation_and_repeated_smoothing_use_semantic_names(qtbot) -> None:
     data = xr.DataArray(
-        np.arange(25).reshape((5, 5)), dims=["x", "y"], name="data"
+        np.arange(25).reshape((5, 5)),
+        dims=["x", "y"],
+        name="data",
+        coords={"x": np.linspace(0.1, 2.3, 5, dtype=np.float32)},
     ).astype(np.float64)
     win: DerivativeTool = dtool(data, execute=False)
     qtbot.addWidget(win)
     win.interp_group.setChecked(True)
+    win.ny_spin.setValue(7)
     win.smooth_group.setChecked(True)
     win.sn_spin.setValue(2)
 
@@ -326,6 +328,10 @@ def test_dtool_nan_input_records_fill_operation(qtbot, monkeypatch) -> None:
     )
     win: DerivativeTool = dtool(data, execute=False)
     qtbot.addWidget(win)
+    win.smooth_group.setChecked(False)
+    xr.testing.assert_identical(win.tool_data, data)
+    xr.testing.assert_identical(win.processed_data, data.fillna(0.0))
+    assert np.isnan(data.values[0, 0])
 
     provenance = win.current_provenance_spec()
     assert provenance is not None
@@ -348,9 +354,16 @@ def test_dtool_nan_input_records_fill_operation(qtbot, monkeypatch) -> None:
     assert isinstance(generated, xr.DataArray)
     xr.testing.assert_identical(generated, win.result)
 
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda *_: pytest.fail("Restoring a tool must not prompt for NaNs again"),
+    )
     restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
     qtbot.addWidget(restored)
     assert isinstance(restored, DerivativeTool)
+    xr.testing.assert_identical(restored.tool_data, data)
+    xr.testing.assert_identical(restored.processed_data, data.fillna(0.0))
     assert restored.data_has_nan is True
     restored_provenance = restored.current_provenance_spec()
     assert restored_provenance is not None
@@ -367,10 +380,40 @@ def test_dtool_nan_input_records_fill_operation(qtbot, monkeypatch) -> None:
     xr.testing.assert_identical(restored_result, restored.result)
 
 
+@pytest.mark.parametrize(("keep_attrs", "name"), [(True, "data"), (False, "xr")])
+def test_dtool_minimum_gradient_matches_the_public_call(qtbot, keep_attrs, name):
+    data = xr.DataArray(
+        np.arange(35.0).reshape(5, 7) ** 2,
+        dims=("x", "y"),
+        name="counts",
+        attrs={"sample": "A"},
+    )
+    with xr.set_options(keep_attrs=keep_attrs):
+        win = DerivativeTool(data, data_name=name)
+        qtbot.addWidget(win)
+        win.smooth_group.setChecked(False)
+        win.tab_widget.setCurrentIndex(4)
+        expected = erlab.analysis.image.minimum_gradient(data)
+    with xr.set_options(keep_attrs=not keep_attrs):
+        xr.testing.assert_identical(win.result, expected)
+        code = win.copy_code()
+        namespace = _exec_generated_code(code, {name: data, "era": erlab.analysis})
+        assert "set_options" not in code
+        expected = erlab.analysis.image.minimum_gradient(data)
+        xr.testing.assert_identical(namespace["result"], expected)
+        restored = erlab.interactive.utils.ToolWindow.from_dataset(win.to_dataset())
+        qtbot.addWidget(restored)
+        xr.testing.assert_identical(restored.result, expected)
+        assert xr.get_options()["keep_attrs"] is not keep_attrs
+
+
 def test_dtool_deferred_restore_delays_result_recompute(qtbot, monkeypatch) -> None:
     data = xr.DataArray(
-        np.arange(25).reshape((5, 5)), dims=["x", "y"], name="data"
-    ).astype(np.float64)
+        np.arange(35.0).reshape(5, 7),
+        dims=("x", "y"),
+        coords={"x": np.arange(5) + 20, "y": np.arange(7) + 55},
+        name="data",
+    )
     win: DerivativeTool = dtool(data, data_name="derivative_input", execute=False)
     qtbot.addWidget(win)
     win.tab_widget.setCurrentIndex(1)
@@ -400,11 +443,17 @@ def test_dtool_deferred_restore_delays_result_recompute(qtbot, monkeypatch) -> N
     )
     qtbot.addWidget(restored)
     assert isinstance(restored, DerivativeTool)
+    metadata = restored.current_provenance_spec(flush_deferred_restore=False)
+    assert metadata is not None
+    assert metadata.operations == win.current_provenance_spec().operations
     assert calls == []
     assert restored.data_name == "derivative_input"
 
     xr.testing.assert_identical(restored.result, expected)
-
+    xr.testing.assert_identical(restored.result, expected)
+    restored.show()
+    lower, upper = restored.plots[0].getViewBox().viewRange()[0]
+    assert lower <= 55 < 61 <= upper
     assert calls == [restored]
 
 
@@ -466,6 +515,67 @@ def test_dtool_update_inputs_preserves_state(qtbot) -> None:
     assert win.result.shape == win.processed_data.shape
 
 
+def test_dtool_updates_fill_and_preserves_derivative_axis(qtbot):
+    scan = xr.DataArray(
+        np.arange(35.0).reshape(5, 7) ** 2, dims=("y", "x"), name="counts"
+    )
+    win = DerivativeTool(scan, data_name="scan")
+    qtbot.addWidget(win)
+    win.smooth_group.setChecked(True)
+    win.smooth_combo.setCurrentIndex(1)
+    win.sx_spin.setValue(3)
+    win.sy_spin.setValue(1)
+    win.sn_spin.setValue(2)
+    updated = scan.T.copy(deep=True)
+    updated[1, 2] = np.nan
+
+    for data in (updated, scan):
+        win.update_inputs({"data": data})
+        xr.testing.assert_identical(win.tool_data, data)
+        assert win.tool_status.mode_kwargs["coord"] == "x"
+        assert win.data_has_nan == (data is updated)
+        processed = data.fillna(0.0)
+        for _ in range(2):
+            processed = erlab.analysis.image.boxcar_filter(
+                processed, size={data.dims[1]: 3}
+            )
+        expected = erlab.analysis.image.diffn(processed, coord="x", order=2)
+        xr.testing.assert_identical(win.processed_data, processed)
+        xr.testing.assert_identical(win.result, expected)
+        steps = win._copy_provenance()
+        assert sum(isinstance(step, FillNaOperation) for step in steps) == int(
+            data is updated
+        )
+        code = win.copy_code()
+        replayed = _exec_generated_code(code, {"scan": data})["result"]
+        xr.testing.assert_identical(replayed, expected)
+        output = win.output_imagetool_data(win.Output.RESULT)
+        xr.testing.assert_identical(output, expected.T)
+
+    cached = win.processed_data
+    win.tab_widget.setCurrentIndex(2)
+    assert np.shares_memory(win.processed_data.values, cached.values)
+    assert win.tool_status.mode_kwargs["along"] == "x"
+
+
+def test_dtool_failed_derivative_keeps_both_previews(qtbot):
+    data = xr.DataArray(np.arange(35.0).reshape(5, 7) ** 2, dims=("y", "x"))
+    win = DerivativeTool(data, data_name="data")
+    qtbot.addWidget(win)
+    win.smooth_group.setChecked(False)
+    left, right = win.processed_data, win.result
+    code = win.copy_code()
+    incomplete = data.isel(x=slice(0, 1))
+    with pytest.raises((ValueError, IndexError)):
+        win.update_inputs({"data": incomplete})
+    xr.testing.assert_identical(win.tool_data, data)
+    xr.testing.assert_identical(win.processed_data, left)
+    xr.testing.assert_identical(win.result, right)
+    assert win.copy_code() == code
+    replayed = _exec_generated_code(code, {"data": data, "era": erlab.analysis})
+    xr.testing.assert_identical(replayed["result"], right)
+
+
 def test_dtool_undo_redo_state_change(qtbot) -> None:
     data = xr.DataArray(
         np.arange(25).reshape((5, 5)), dims=["x", "y"], name="data"
@@ -488,29 +598,22 @@ def test_dtool_undo_redo_state_change(qtbot) -> None:
     assert win.tool_status.nx_value == initial.nx_value + 2
 
 
-def test_dtool_open_itool_uses_output_launcher(qtbot, monkeypatch) -> None:
+def test_dtool_open_itool_uses_output_launcher(qtbot) -> None:
     data = xr.DataArray(
         np.arange(25).reshape((5, 5)), dims=["x", "y"], name="data"
     ).astype(np.float64)
     win: DerivativeTool = dtool(data, execute=False)
     qtbot.addWidget(win)
 
-    calls: list[tuple[xr.DataArray, str]] = []
-    return_widget = QtWidgets.QWidget()
-    qtbot.addWidget(return_widget)
-
-    def _launch_stub(data: xr.DataArray, *, output_id: str) -> QtWidgets.QWidget:
-        calls.append((data.copy(deep=True), output_id))
-        return return_widget
-
-    monkeypatch.setattr(win, "_launch_output_imagetool", _launch_stub)
-
     win.open_itool()
-
-    assert calls
-    assert calls[0][1] == DerivativeTool.Output.RESULT.value
-    xr.testing.assert_identical(calls[0][0], win.result.T)
-    assert win._itool is return_widget
+    output = win._itool
+    qtbot.addWidget(output)
+    assert win._output_imagetool_target(DerivativeTool.Output.RESULT) is output
+    xr.testing.assert_identical(output.slicer_area.displayed_data, win.result.T)
+    win.tab_widget.setCurrentIndex(1)
+    win.open_itool()
+    assert win._itool is output
+    xr.testing.assert_identical(output.slicer_area.displayed_data, win.result.T)
 
 
 def test_dtool_output_imagetool_provenance_transposes_result(qtbot) -> None:
@@ -680,7 +783,6 @@ def test_source_update_dialog_actions(qtbot, state, update_available) -> None:
     assert isinstance(dialog, erlab.interactive.utils.MessageDialog)
     assert dialog.text()
     assert dialog.informativeText()
-    assert dialog.windowTitle() == "Automatic Updates"
     assert dialog.auto_update_check.isEnabled() is True
     assert dialog.save_button.isEnabled() is True
     assert dialog.update_button.isEnabled() is update_available

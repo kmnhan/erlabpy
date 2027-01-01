@@ -378,7 +378,7 @@ def test_conversion_reads_lazy_energy_once(density_map, angular_map, method):
     energies = delayed("energy", np.array([24.3, -1.0, 0.0]))
     source = data.copy(data=delayed("intensity", data.values))
     source.hv.data = energies[0]
-    source.eV.data = energies[1:]
+    source.eV.data = energies[1:].rechunk(1)
     source.monitor.data = delayed("monitor", data.monitor.values)
     original = source.eV.data
 
@@ -1139,13 +1139,16 @@ def test_convert_jacobian_composition_keeps_curved_cut_coordinates(
 
 
 def test_convert_jacobian_lazy_extra_dimensions(density_map):
-    data = density_map.expand_dims(repeat=[0, 1]).transpose(
+    data = density_map.expand_dims(repeat=[0, 1, 2]).transpose(
         "eV", "repeat", "beta", "alpha"
     )
     kwargs = {"kx": [-0.2, 0.0, 0.2], "ky": [-0.1, 0.0, 0.1], "jacobian": True}
+    data = data.assign_coords(monitor=("alpha", np.arange(data.sizes["alpha"])))
     expected = data.kspace.convert(**kwargs)
-    lazy = data.chunk({"repeat": 1}).kspace.convert(**kwargs)
-    assert lazy.chunks is not None
+    chunked = data.chunk({"repeat": 2, "alpha": 2, "eV": 1})
+    chunked = chunked.assign_coords(monitor=chunked.monitor.chunk(alpha=5))
+    lazy = chunked.kspace.convert(**kwargs)
+    assert lazy.chunksizes["repeat"] == (2, 1)
     xarray.testing.assert_identical(lazy.compute(), expected)
 
 
@@ -1352,8 +1355,9 @@ def test_convert_hv_maps_lazy_batch_dimensions(density_map):
     targets = {"kx": [-0.2, 0.0, 0.2], "ky": [-0.1, 0.0], "kz": [2.7, 2.8, 2.9]}
     expected = data.kspace.convert(**targets, jacobian=True)
     assert expected.notnull().any()
-    lazy = data.chunk({"repeat": 1}).kspace.convert(**targets, jacobian=True)
-    assert lazy.chunks is not None
+    chunked = data.chunk({"repeat": 1, "hv": 1, "eV": 1})
+    lazy = chunked.kspace.convert(**targets, jacobian=True)
+    assert lazy.chunksizes["repeat"] == (1, 1)
     xarray.testing.assert_identical(lazy.compute(), expected)
     expanded = data.kspace.convert(
         kx=[-0.3, -0.2, 0.0, 0.1, 0.2],

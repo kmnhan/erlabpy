@@ -63,9 +63,10 @@ def _dataset(
 
 
 def _parameters(dataset: xr.Dataset | None) -> tuple[str, ...]:
-    if dataset is None or "param" not in dataset.coords:
+    if dataset is None or "modelfit_coefficients" not in dataset:
         return ()
-    return tuple(str(value) for value in dataset.param.values)
+    parameter = dataset.modelfit_coefficients.dims[-1]
+    return tuple(str(value) for value in dataset[parameter].values)
 
 
 def _selected_parameters(
@@ -82,9 +83,7 @@ def _selected_parameters(
 
 
 def _dimension(dataset: xr.Dataset) -> str | None:
-    dimensions = tuple(
-        dim for dim in dataset.modelfit_coefficients.dims if dim != "param"
-    )
+    dimensions = dataset.modelfit_coefficients.dims[:-1]
     if len(dimensions) > 1:
         raise FigureComposerInputError("Choose parameters from a one-dimensional scan.")
     return str(dimensions[0]) if dimensions else None
@@ -231,11 +230,12 @@ def _render(
     groups = (names,) if dimension is None else tuple((name,) for name in names)
     for group in groups:
         selected: str | list[str] = list(group) if dimension is None else group[0]
-        values = dataset.modelfit_coefficients.sel(param=selected)
+        indexer = {dataset.modelfit_coefficients.dims[-1]: selected}
+        values = dataset.modelfit_coefficients.sel(indexer)
         errors = dataset.get("modelfit_stderr")
         yerr = None
         if operation.fit_show_yerr and errors is not None:
-            errors = errors.sel(param=selected)
+            errors = errors.sel(indexer)
             yerr = errors.where(np.isfinite(errors) & (errors >= 0))
         axis.errorbar(
             list(group) if dimension is None else dataset[dimension].values,
@@ -256,17 +256,18 @@ def _code_lines(tool: FigureComposerTool, operation: FigureOperationState) -> li
     groups = (names,) if dimension is None else tuple((name,) for name in names)
     lines = []
     for group in groups:
-        selected = repr(list(group) if dimension is None else group[0])
+        selected = list(group) if dimension is None else group[0]
+        indexer = {dataset.modelfit_coefficients.dims[-1]: selected}
         x = (
             repr(list(group))
             if dimension is None
             else f"{source}[{dimension!r}].values"
         )
-        y = f"{source}.modelfit_coefficients.sel(param={selected}).values"
+        y = f"{source}.modelfit_coefficients.sel({indexer!r}).values"
         kwargs = _plot_kwargs(operation, group[0] if len(group) == 1 else "Parameters")
         arguments = f"{x}, {y}"
         if operation.fit_show_yerr and "modelfit_stderr" in dataset:
-            errors = f"{source}.modelfit_stderr.sel(param={selected})"
+            errors = f"{source}.modelfit_stderr.sel({indexer!r})"
             arguments += (
                 f", yerr={errors}.where(np.isfinite({errors}) & ({errors} >= 0)).values"
             )

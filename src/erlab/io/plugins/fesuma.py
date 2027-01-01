@@ -280,7 +280,7 @@ class FeSuMaLoader(LoaderBase):
                 data=np.broadcast_to(np.zeros((), dtype=float), data.shape)
             )
         else:
-            data = xr.apply_ufunc(
+            data = erlab.utils.array._apply_parallel_ufunc(
                 _resample_image,
                 data,
                 input_core_dims=[list(dims)],
@@ -293,7 +293,6 @@ class FeSuMaLoader(LoaderBase):
                     "weights": weights,
                 },
                 vectorize=True,
-                dask="parallelized",
                 output_dtypes=[np.float64],
                 dask_gufunc_kwargs={
                     "output_sizes": dict(

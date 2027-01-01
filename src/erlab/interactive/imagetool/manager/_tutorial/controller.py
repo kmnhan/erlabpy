@@ -33,8 +33,9 @@ from erlab.interactive.imagetool.manager._tutorial.framework import (
 )
 
 if typing.TYPE_CHECKING:
+    from erlab._provenance._document import CopiedSteps
+    from erlab._provenance._model import ToolProvenanceOperation
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceOperation
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 
@@ -153,7 +154,6 @@ class _TutorialController(TourController):
         self._expected_reveal_uid: str | None = None
         self._revealed_uid: str | None = None
         self._reveal_action: QtGui.QAction | None = None
-        self._operations_copied = False
         self._copied_reusable_operations: tuple[ToolProvenanceOperation, ...] | None = (
             None
         )
@@ -176,9 +176,7 @@ class _TutorialController(TourController):
         self._generation_signals.published.connect(self._file_published)
         self._generation_signals.completed.connect(self._generation_completed)
         self._generation_signals.failed.connect(self._generation_failed)
-        self._manager._metadata_copy_selected_action.triggered.connect(
-            self._operations_copy_triggered
-        )
+        self._manager._sigStepsCopied.connect(self._steps_copied)
 
     @property
     def steps(self) -> tuple[TourStep, ...]:
@@ -519,9 +517,7 @@ class _TutorialController(TourController):
             self._loader_context.__exit__(None, None, None)
             self._loader_context_entered = False
         with contextlib.suppress(RuntimeError, TypeError):
-            self._manager._metadata_copy_selected_action.triggered.disconnect(
-                self._operations_copy_triggered
-            )
+            self._manager._sigStepsCopied.disconnect(self._steps_copied)
         if self._reveal_action is not None:
             with contextlib.suppress(RuntimeError, TypeError):
                 self._reveal_action.triggered.disconnect(self._manager_reveal_triggered)
@@ -1230,30 +1226,16 @@ class _TutorialController(TourController):
                 auto_advance=False,
             ),
             TourStep(
-                "expand-input-history",
-                "Input history",
-                "Select the arrow beside the highlighted input row to show the "
-                "steps that were applied before the momentum conversion.",
-                mode="action",
-                target=self._reusable_input_target,
-                allowed_inputs=actions,
-                allowed_objects=(lambda: self._manager.metadata_derivation_list,),
-                completion=self._reusable_input_expanded,
-                reveal=self._show_converted_map_provenance,
-                auto_advance=False,
-            ),
-            TourStep(
                 "select-reusable-operations",
                 "Steps to reuse",
-                "Select these three rows: "
-                "Scale/Offset Coordinate, Set normal emission, and Convert "
-                "to momentum.",
+                "In the [[ui:managerProvenancePage]] tab, select Scale/Offset "
+                "Coordinate, Set normal emission, and Convert to momentum.",
                 mode="action",
                 hint=f"Hold {_CURSOR_MODIFIER_LABEL} while you select all three rows.",
                 target=lambda: self._manager.metadata_derivation_list,
                 allowed_inputs=actions,
                 completion=self._reusable_operations_selected,
-                reveal=self._show_converted_map_provenance,
+                reveal=self._show_reusable_operations,
                 auto_advance=False,
             ),
             TourStep(
@@ -1558,7 +1540,6 @@ class _TutorialController(TourController):
                 "Reveal in Manager",
             ),
             "select-converted-map": lambda: self._select_uid(self._converted_map_uid()),
-            "expand-input-history": self._debug_expand_reusable_input,
             "select-reusable-operations": self._debug_select_reusable_operations,
             "copy-reusable-operations": self._debug_copy_reusable_operations,
             "select-raw-cut": lambda: self._select_uid(self._raw_cut_uid()),
@@ -1750,12 +1731,6 @@ class _TutorialController(TourController):
             QtCore.QItemSelectionModel.SelectionFlag.NoUpdate,
         )
 
-    def _debug_expand_reusable_input(self) -> None:
-        item = self._reusable_input_item()
-        if item is None:
-            raise RuntimeError("The input provenance row is not available.")
-        item.setExpanded(True)
-
     def _reusable_operation_items(
         self,
     ) -> (
@@ -1766,36 +1741,21 @@ class _TutorialController(TourController):
         ]
         | None
     ):
-        from erlab.interactive.imagetool import _kspace_conversion
-        from erlab.interactive.imagetool._provenance._operations import (
-            AffineCoordOperation,
-        )
+        from erlab._provenance import _kspace_conversion
+        from erlab._provenance._operations import AffineCoordOperation
         from erlab.interactive.imagetool.manager._widgets import (
             _METADATA_DERIVATION_ROW_ROLE,
         )
 
-        uid = self._converted_map_uid()
-        if uid is None:
-            return None
-        node = self._manager._tool_graph.nodes.get(uid)
-        if node is None or node.displayed_provenance_spec is None:
-            return None
         operation_items: list[QtWidgets.QTreeWidgetItem] = []
         group_items: list[QtWidgets.QTreeWidgetItem] = []
-        operation_list = self._manager.metadata_derivation_list
-        for row_index in range(operation_list.conceptual_count()):
-            item = operation_list.conceptual_item(row_index)
-            if item is None:
-                continue
+        iterator = QtWidgets.QTreeWidgetItemIterator(
+            self._manager.metadata_derivation_list
+        )
+        while (item := iterator.value()) is not None:
+            iterator += 1
             row = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-            ref = getattr(row, "replay_ref", None)
-            spec = self._manager._provenance_edit_controller._display_spec_for_row(
-                node,
-                row,
-            )
-            operation = (
-                None if ref is None or spec is None else spec._operation_for_ref(ref)
-            )
+            operation = row.operation
             if operation is None:
                 continue
             if (
@@ -1815,25 +1775,18 @@ class _TutorialController(TourController):
             return None
         return operation_items[0], group_items[0], group_items[1]
 
-    def _reusable_input_item(self) -> QtWidgets.QTreeWidgetItem | None:
+    def _show_reusable_operations(self) -> None:
+        self._show_converted_map_provenance()
+        self._manager.inspector_tabs.setCurrentWidget(
+            self._manager.metadata_provenance_page
+        )
+        # The energy correction belongs to the recorded input of ktool.
+        self._manager.metadata_derivation_list.expandToDepth(0)
         items = self._reusable_operation_items()
-        if items is None:
-            return None
-        return items[0].parent()
-
-    def _reusable_input_target(self) -> ModelIndexTarget | None:
-        item = self._reusable_input_item()
-        if item is None:
-            return None
-        operation_list = self._manager.metadata_derivation_list
-        index = operation_list.indexFromItem(item)
-        if not index.isValid():
-            return None
-        return ModelIndexTarget(operation_list, index)
-
-    def _reusable_input_expanded(self) -> bool:
-        item = self._reusable_input_item()
-        return item is not None and item.isExpanded()
+        if items is not None:
+            self._manager.metadata_derivation_list.scrollToItem(
+                items[1], QtWidgets.QAbstractItemView.ScrollHint.PositionAtCenter
+            )
 
     def _debug_paste_reusable_operations(self) -> None:
         self._manager._build_metadata_derivation_menu(include_row_actions=False)
@@ -2591,19 +2544,12 @@ class _TutorialController(TourController):
         self._show_uid(self._raw_cut_uid())
 
     def _prepare_operations_copy(self) -> None:
-        self._operations_copied = False
         self._copied_reusable_operations = None
         self._show_converted_map_provenance()
 
-    def _operations_copy_triggered(self) -> None:
-        payload = self._manager._details_panel._selected_derivation_step_payload()
-        self._operations_copied = bool(
-            payload is not None and self._reusable_operations_selected()
-        )
+    def _steps_copied(self, payload: CopiedSteps) -> None:
         self._copied_reusable_operations = (
-            payload.operations
-            if self._operations_copied and payload is not None
-            else None
+            payload.operations if self._reusable_operations_selected() else None
         )
         self.notify_state_changed()
 
@@ -2635,11 +2581,10 @@ class _TutorialController(TourController):
         return None if clipboard is None else clipboard.dataChanged
 
     def _provenance_steps_on_clipboard(self) -> bool:
-        operations = self._clipboard_provenance_operations()
-        return bool(
-            self._operations_copied
-            and operations is not None
-            and operations == self._copied_reusable_operations
+        return (
+            self._copied_reusable_operations is not None
+            and self._clipboard_provenance_operations()
+            == self._copied_reusable_operations
         )
 
     def _paste_operations_event_predicate(

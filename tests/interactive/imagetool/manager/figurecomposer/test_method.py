@@ -2037,6 +2037,9 @@ def test_figure_composer_label_completion_accepts_current_line(qtbot) -> None:
     assert label_input.completion_completer.completionCount() == len(
         completion_values.LABEL_COMPLETIONS
     )
+    qtbot.keyClick(label_input.completer_popup, QtCore.Qt.Key.Key_Escape)
+    assert not label_input.completer_popup.isVisible()
+    assert label_input.toPlainText() == "first\n$E-E"
 
 
 def test_figure_composer_line_edit_completion_accepts_font_size_name(

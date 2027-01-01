@@ -612,16 +612,6 @@ def _panel_line_kw_argument(
     return _nested_panel_values(keys, operation.order, value_getter)
 
 
-def _has_panel_line_kw_overrides(
-    tool: FigureComposerTool, operation: FigureOperationState
-) -> bool:
-    if not operation.panel_styles_enabled:
-        return False
-    keys = _plot_slices_panel_keys(tool._document, tool._source_display_name, operation)
-    styles = _panel_style_map_for_keys(operation, keys)
-    return any(_panel_style_has_line_override(style) for style in styles.values())
-
-
 def _plot_slices_line_label_contexts(
     context: FigureRecipeContext,
     source_display_name: Callable[[str], str],

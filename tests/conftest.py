@@ -105,6 +105,10 @@ _XDIST_WORKER_ERRORS: list[str] = []
 _QT_WIDGET_REFERENCES = pytest.StashKey[list[QtWidgets.QWidget]]()
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--ci-shard", nargs=2, type=int, metavar=("PART", "TOTAL"))
+
+
 def pytest_configure(config: pytest.Config) -> None:
     worker_id = os.environ.get("PYTEST_XDIST_WORKER", "main")
     catalog_directory = tempfile.TemporaryDirectory(
@@ -234,7 +238,22 @@ def _test_data_dir_ready(path: pathlib.Path) -> bool:
 
 
 @pytest.hookimpl(tryfirst=True)
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    if shard := config.getoption("ci_shard"):
+        part, total = shard
+        if not 1 <= part <= total:
+            raise pytest.UsageError("Expected 1 <= PART <= TOTAL for --ci-shard")
+        selected, deselected = [], []
+        for item in items:
+            if _CI_TEST_GROUPS.shard_for(item.nodeid, total) == part:
+                selected.append(item)
+            else:
+                deselected.append(item)
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+
     for item in items:
         rel_path = pathlib.Path(item.path).resolve().relative_to(REPO_ROOT).as_posix()
 
@@ -275,6 +294,21 @@ def pytest_runtest_call(item: pytest.Item):
         # pytest-qt processes events after the body returns. Keep its weakly tracked
         # widgets alive so collection cannot delete a scene inside a Qt callback.
         _retain_qtbot_widgets(item)
+
+
+@pytest.fixture
+def _collect_qt_cycles_before_refit() -> None:
+    if API_NAME != "PySide6":
+        return
+
+    # Release Qt cycles left by earlier tests before a fit worker can collect them.
+    app = QtWidgets.QApplication.instance()
+    deferred_delete = QtCore.QEvent.Type.DeferredDelete.value
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
+    gc.collect()
+    if app is not None:
+        app.sendPostedEvents(None, deferred_delete)
 
 
 def _release_pyqt_owned_wrappers() -> None:
@@ -390,6 +424,14 @@ def _isolate_qt_clipboard() -> Iterator[InMemoryClipboard]:
         yield clipboard
     finally:
         reset_test_qt_clipboard()
+
+
+@pytest.fixture
+def reloadable_interactive_utils(monkeypatch):
+    """Keep reloads from replacing the Qt classes imported by other tests."""
+    monkeypatch.delattr(erlab.interactive, "utils")
+    monkeypatch.delitem(sys.modules, "erlab.interactive.utils")
+    return importlib.import_module("erlab.interactive.utils")
 
 
 @pytest.fixture(autouse=True)
@@ -584,13 +626,21 @@ def manager_context() -> Callable[
         imagetool_manager.PORT_WATCH = 0
         imagetool_manager_server.PORT = 0
         imagetool_manager_server.PORT_WATCH = 0
-        imagetool_manager._always_use_socket = use_socket
 
         _drain_qt_events()
-        imagetool_manager.main(execute=False)
-
         try:
-            yield imagetool_manager._manager_instance
+            with pytest.MonkeyPatch.context() as patch:
+                # Pytest owns process logging. Application startup would add a
+                # persistent file handler for every Manager created in this worker.
+                patch.setattr(imagetool_manager, "configure_logging", lambda: None)
+                imagetool_manager.main(execute=False)
+                if use_socket:
+                    patch.setattr(
+                        imagetool_manager_server,
+                        "_direct_manager_for_target",
+                        lambda _target: None,
+                    )
+                yield imagetool_manager._manager_instance
         finally:
             manager = imagetool_manager._manager_instance
             if manager is not None:
@@ -639,7 +689,6 @@ def manager_context() -> Callable[
                         time.sleep(0.01)
                 _drain_qt_events(iterations=3)
             imagetool_manager._manager_instance = None
-            imagetool_manager._always_use_socket = False
             imagetool_manager.PORT = original_port
             imagetool_manager.PORT_WATCH = original_port_watch
             imagetool_manager_server.PORT = original_server_port
@@ -925,7 +974,7 @@ def cover_qthreads(monkeypatch, qtbot, pytestconfig):
 @pytest.fixture(autouse=True)
 def cover_qthreadpool(monkeypatch, qtbot, pytestconfig):
     # https://github.com/nedbat/coveragepy/issues/686#issuecomment-2435049275
-    from qtpy.QtCore import QThreadPool
+    from qtpy.QtCore import QRunnable, QThreadPool
 
     base_start = QThreadPool.start
     QThreadPool.globalInstance().setMaxThreadCount(1)
@@ -934,13 +983,17 @@ def cover_qthreadpool(monkeypatch, qtbot, pytestconfig):
         return
 
     def start_with_trace(self, runnable, *args, **kwargs):
-        original_run = runnable.run
+        # Qt accepts both a QRunnable and a zero-argument callable.
+        original_run = runnable.run if isinstance(runnable, QRunnable) else runnable
 
-        def wrapped_run(*a, **kw):
-            sys.settrace(threading._trace_hook)
-            return original_run(*a, **kw)
+        def wrapped_run():
+            sys.settrace(threading.gettrace())
+            return original_run()
 
-        runnable.run = wrapped_run
+        if isinstance(runnable, QRunnable):
+            runnable.run = wrapped_run
+        else:
+            runnable = wrapped_run
         return base_start(self, runnable, *args, **kwargs)
 
     monkeypatch.setattr(QThreadPool, "start", start_with_trace)

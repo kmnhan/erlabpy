@@ -12,6 +12,8 @@ import numpy as np
 import xarray as xr
 
 import erlab
+from erlab.analysis.fit import _serialization as fit_serialization
+from erlab.utils import _netcdf
 
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,13 +38,8 @@ class FigureFitParameterSourceSnapshot:
         errors = data.modelfit_stderr
         data["modelfit_stderr"] = errors.where(np.isfinite(errors) & (errors > 0))
         if provenance_spec is not None:
-            from erlab.interactive.imagetool._provenance._model import (
-                ReplayStep,
-                parse_tool_provenance_spec,
-            )
-            from erlab.interactive.imagetool._provenance._operations import (
-                ScriptCodeOperation,
-            )
+            from erlab._provenance._model import ReplayStep, parse_tool_provenance_spec
+            from erlab._provenance._operations import ScriptCodeOperation
 
             spec = parse_tool_provenance_spec(dict(provenance_spec))
             if spec is None or spec.active_name is None:
@@ -75,18 +72,13 @@ class FigureFitParameterSourceSnapshot:
 
     @property
     def parameter_names(self) -> tuple[str, ...]:
-        return tuple(str(value) for value in self.dataset.param.values)
+        parameter = self.dataset.modelfit_coefficients.dims[-1]
+        return tuple(str(value) for value in self.dataset[parameter].values)
 
     @property
     def dimension(self) -> str | None:
-        return next(
-            (
-                str(dim)
-                for dim in self.dataset.modelfit_coefficients.dims
-                if dim != "param"
-            ),
-            None,
-        )
+        dims = self.dataset.modelfit_coefficients.dims
+        return str(dims[0]) if len(dims) > 1 else None
 
     @property
     def native_dataset(self) -> xr.Dataset:
@@ -119,7 +111,7 @@ class FigureFitSourceSnapshot:
         provenance_spec: Mapping[str, typing.Any] | None = None,
     ) -> FigureFitSourceSnapshot:
         """Capture a complete fit result without retaining its mutable objects."""
-        blob = erlab.interactive.utils._serialize_fit_dataset_blob(result_ds).tobytes()
+        blob = fit_serialization.serialize_dataset(result_ds).tobytes()
         result_name = next(
             name for name in result_ds if str(name).endswith("modelfit_results")
         )
@@ -154,11 +146,10 @@ class FigureFitSourceSnapshot:
             native = stored.drop_vars(
                 [name for name in stored if str(name).endswith("modelfit_results")]
             ).load()
-        from erlab.interactive.imagetool import _serialization
 
-        name = erlab.interactive.utils._fit_dataset_private_coord_data_name(native)
+        name = fit_serialization.private_coord_data_name(native)
         if name is not None:
-            native = _serialization.restore_private_coords(native, name)
+            native = _netcdf.restore_private_coords(native, name)
         return native
 
     @property
@@ -169,7 +160,7 @@ class FigureFitSourceSnapshot:
 
     def result_dataset(self) -> xr.Dataset:
         """Decode the result after the caller validates its execution capability."""
-        return erlab.interactive.utils._deserialize_fit_dataset_blob(
+        return fit_serialization.deserialize_dataset(
             np.frombuffer(self.blob, dtype=np.uint8)
         )
 

@@ -18,25 +18,21 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive._options.core
 import erlab.interactive.imagetool.manager._base as manager_base
-import erlab.interactive.imagetool.manager._dependency as manager_dependency
 import erlab.interactive.imagetool.manager._io as manager_io
 import erlab.interactive.imagetool.manager._wrapper as manager_wrapper
 import erlab.interactive.imagetool.viewer_linking as imagetool_viewer_linking
 import erlab.interactive.imagetool.viewer_state as imagetool_viewer_state
-from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._files import _PreparedInputData
+from erlab._provenance._model import (
     FileDataSelection,
     ScriptInput,
     ToolProvenanceSpec,
     full_data,
     script,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    GaussianFilterOperation,
-    ScriptCodeOperation,
-)
+from erlab._provenance._operations import GaussianFilterOperation, ScriptCodeOperation
+from erlab.interactive.imagetool import itool
 from erlab.interactive.imagetool.manager import ImageToolManager, load_in_manager
-from erlab.interactive.imagetool.manager._dependency import _ManagerDependencyTracker
 from erlab.interactive.imagetool.manager._dialogs import (
     _LinkSettingsDialog,
     _NameFilterDialog,
@@ -52,16 +48,15 @@ from erlab.interactive.imagetool.manager._modelview import (
     _RowBadge,
 )
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
 from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
-
-from .helpers import (
+from tests.interactive.imagetool.manager.helpers import (
     assert_nonempty_tooltip,
     click_tree_view_pos,
     metadata_detail_map,
     select_child_tool,
     select_tools,
+    wait_for_idle_work,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,7 +71,7 @@ def test_details_refresh_queue_ignores_superseded_idle_request(qtbot) -> None:
         lambda pending: flushed.append(set(pending)),
         idle_scheduler=lambda _key, callback: idle_callbacks.append(callback),
     )
-    queue.set_interval(1)
+    queue._timer.setInterval(1)
 
     queue.schedule("node")
     qtbot.wait_until(lambda: len(idle_callbacks) == 1)
@@ -85,367 +80,13 @@ def test_details_refresh_queue_ignores_superseded_idle_request(qtbot) -> None:
     queue.schedule("node")
     stale_callback()
     assert flushed == []
-    assert queue.pending_uids == {"node"}
+    assert queue._timer.isActive()
 
     qtbot.wait_until(lambda: len(idle_callbacks) == 1)
     idle_callbacks.pop()()
 
     assert flushed == [{"node"}]
-    assert not queue.pending_uids
-
-    direct_flushed: list[set[str]] = []
-    direct_parent = QtCore.QObject()
-    direct_queue = _ManagerDetailsRefreshQueue(
-        direct_parent,
-        lambda pending: direct_flushed.append(set(pending)),
-    )
-    direct_queue.set_interval(1)
-    direct_queue.schedule("direct-node")
-    qtbot.wait_until(lambda: direct_flushed == [{"direct-node"}])
-
-
-def test_dependency_tracker_uses_tool_script_inputs() -> None:
-    source = script(
-        start_label="Source",
-        seed_code="source = data",
-        active_name="source",
-    )
-    dependent = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-                provenance_spec=source,
-            ),
-        ),
-    )
-
-    class _PassiveNode:
-        is_imagetool = False
-        has_replay_source = False
-        provenance_revision = 0
-        tool_script_inputs = dependent.script_inputs
-
-        @property
-        def tool_window(self):
-            pytest.fail("dependency tracking must not inspect the ToolWindow")
-
-    graph = types.SimpleNamespace(nodes={"dependent-uid": _PassiveNode()})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-
-    refs = tracker.refs_for_uid("dependent-uid")
-
-    assert len(refs) == 1
-    assert refs[0].node_uid == "source-uid"
-
-
-def test_dependency_tracker_uses_model_owned_provenance_inputs() -> None:
-    dependent = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-            ),
-        ),
-    )
-    node = types.SimpleNamespace(
-        is_imagetool=False,
-        has_replay_source=False,
-        provenance_revision=0,
-        tool_script_inputs=(),
-        provenance_spec=dependent,
-    )
-    graph = types.SimpleNamespace(nodes={"dependent-uid": node})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-
-    refs = tracker.refs_for_uid("dependent-uid")
-
-    assert len(refs) == 1
-    assert refs[0].node_uid == "source-uid"
-
-
-def test_dependency_tracker_handles_cycles_and_missing_nodes() -> None:
-    def node(*inputs: ScriptInput):
-        return types.SimpleNamespace(
-            is_imagetool=False,
-            has_replay_source=False,
-            provenance_revision=0,
-            tool_script_inputs=inputs,
-        )
-
-    graph = types.SimpleNamespace(
-        nodes={
-            "first": node(
-                ScriptInput(name="second", node_uid="second"),
-                ScriptInput(name="missing", node_uid="missing"),
-            ),
-            "second": node(ScriptInput(name="first", node_uid="first")),
-        }
-    )
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-
-    assert not tracker.transitively_depends_on("first", "absent")
-
-
-def test_dependency_tracker_indexes_dependents_and_caches_status() -> None:
-    initial_snapshot = "snapshot-1"
-    source_spec = script(
-        start_label="Source",
-        seed_code="source = data",
-        active_name="source",
-    )
-    dependent_spec = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-                node_snapshot_token=initial_snapshot,
-                provenance_spec=source_spec,
-            ),
-        ),
-    )
-    snapshot = [initial_snapshot]
-    snapshot_calls: list[str] = []
-
-    def _snapshot_token_for_role(role: str) -> str:
-        snapshot_calls.append(role)
-        return snapshot[0]
-
-    source_node = types.SimpleNamespace(
-        is_imagetool=True,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=None,
-        provenance_revision=0,
-        snapshot_token_for_role=_snapshot_token_for_role,
-    )
-    dependent_node = types.SimpleNamespace(
-        is_imagetool=True,
-        has_replay_source=False,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=dependent_spec,
-        provenance_revision=0,
-    )
-    graph = types.SimpleNamespace(
-        nodes={
-            "source-uid": source_node,
-            "dependent-uid": dependent_node,
-        }
-    )
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-    tracker.note_uid("source-uid")
-    tracker.note_uid("dependent-uid")
-
-    assert tracker.status_for_uid("dependent-uid") == "current"
-    assert tracker.status_for_uid("dependent-uid") == "current"
-    assert snapshot_calls == ["displayed"]
-
-    snapshot[0] = "snapshot-2"
-    assert tracker.dependent_uids("source-uid") == ["dependent-uid"]
-    assert tracker.status_for_uid("dependent-uid") == "changed"
-    assert snapshot_calls == ["displayed", "displayed"]
-
-    graph.nodes.pop("source-uid")
-    tracker.clear_uid("source-uid")
-    assert tracker.dependent_uids("source-uid") == ["dependent-uid"]
-    assert tracker.status_for_uid("dependent-uid") == "missing"
-
-    snapshot[0] = initial_snapshot
-    graph.nodes["source-uid"] = source_node
-    tracker.note_uid("source-uid")
-    assert tracker.status_for_uid("dependent-uid") == "current"
-
-    tracker.queue_source_refresh("blocker-uid", "dependent-uid")
-    tracker.clear_uid("dependent-uid")
-    assert not tracker.has_pending_source_refreshes()
-
-    tracker._source_uids_by_dependent["orphan-dependent"] = {"orphan-source"}
-    tracker._remove_reverse_refs("orphan-dependent")
-
-
-def test_dependency_tracker_discards_failed_refresh_chain() -> None:
-    graph = types.SimpleNamespace(nodes={})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-    tracker.queue_source_refresh("upstream", "failed")
-    tracker.queue_source_refresh("failed", "child")
-    tracker.queue_source_refresh("child", "grandchild")
-    tracker.queue_source_refresh("other-upstream", "grandchild")
-    tracker.queue_source_refresh("unrelated", "kept")
-
-    tracker.discard_source_refresh_chain("failed")
-
-    assert not tracker.source_refresh_queued("upstream", "failed")
-    assert not tracker.source_refresh_queued("failed", "child")
-    assert not tracker.source_refresh_queued("child", "grandchild")
-    assert not tracker.source_refresh_queued("other-upstream", "grandchild")
-    assert tracker.source_refresh_queued("unrelated", "kept")
-
-
-def test_dependency_tracker_drops_missing_uid_from_pending_index() -> None:
-    node = types.SimpleNamespace(
-        is_imagetool=True,
-        tool_window=None,
-        provenance_spec=None,
-        provenance_revision=0,
-    )
-    graph = types.SimpleNamespace(nodes={"removed-uid": node})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-    tracker.note_uid("removed-uid")
-
-    graph.nodes.pop("removed-uid")
-
-    assert tracker.refs_for_uid("removed-uid") == ()
-    assert not tracker._unindexed_uids
-
-
-def test_dependency_tracker_cache_follows_node_identity_and_revision(
-    monkeypatch,
-) -> None:
-    def _dependent_spec(source_uid: str) -> ToolProvenanceSpec:
-        return script(
-            start_label="Dependent",
-            seed_code="derived = source",
-            active_name="derived",
-            script_inputs=(
-                ScriptInput(
-                    name="source",
-                    label="Source",
-                    node_uid=source_uid,
-                ),
-            ),
-        )
-
-    node = types.SimpleNamespace(
-        is_imagetool=True,
-        has_replay_source=False,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=_dependent_spec("source-a"),
-        provenance_revision=0,
-    )
-    graph = types.SimpleNamespace(nodes={"dependent": node})
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-    ref_scans = 0
-    original_refs = manager_dependency.script_inputs_dependency_refs
-
-    def _record_refs(script_inputs):
-        nonlocal ref_scans
-        ref_scans += 1
-        return original_refs(script_inputs)
-
-    monkeypatch.setattr(
-        manager_dependency,
-        "script_inputs_dependency_refs",
-        _record_refs,
-    )
-
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-a"
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-a"
-    assert ref_scans == 1
-
-    node.provenance_spec = _dependent_spec("source-b")
-    node.provenance_revision += 1
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-b"
-    assert ref_scans == 2
-
-    replacement = types.SimpleNamespace(
-        is_imagetool=True,
-        has_replay_source=False,
-        tool_window=None,
-        tool_script_inputs=(),
-        provenance_spec=_dependent_spec("source-c"),
-        provenance_revision=node.provenance_revision,
-    )
-    graph.nodes["dependent"] = replacement
-    assert tracker.refs_for_uid("dependent")[0].node_uid == "source-c"
-    assert ref_scans == 3
-
-
-def test_dependency_tracker_does_not_scan_all_nodes_for_dependents() -> None:
-    class _NoIterationDict(dict[str, object]):
-        def __iter__(self):
-            pytest.fail("dependent lookup must not scan all manager nodes")
-
-    source_spec = script(
-        start_label="Source",
-        seed_code="source = data",
-        active_name="source",
-    )
-    dependent_spec = script(
-        start_label="Dependent",
-        seed_code="derived = source",
-        active_name="derived",
-        script_inputs=(
-            ScriptInput(
-                name="source",
-                label="Source",
-                node_uid="source-uid",
-                provenance_spec=source_spec,
-            ),
-        ),
-    )
-    nodes = _NoIterationDict(
-        {
-            "source-uid": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=source_spec,
-                provenance_revision=0,
-            ),
-            "dependent-b": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=dependent_spec,
-                provenance_revision=0,
-            ),
-            "unrelated": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=None,
-                provenance_revision=0,
-            ),
-            "dependent-a": types.SimpleNamespace(
-                is_imagetool=True,
-                has_replay_source=False,
-                tool_window=None,
-                tool_script_inputs=(),
-                provenance_spec=dependent_spec,
-                provenance_revision=0,
-            ),
-        }
-    )
-    graph = types.SimpleNamespace(nodes=nodes)
-    tracker = _ManagerDependencyTracker(typing.cast("_ManagerToolGraph", graph))
-    for uid in ("source-uid", "dependent-b", "unrelated", "dependent-a"):
-        tracker.note_uid(uid)
-
-    assert tracker.dependent_uids("source-uid") == [
-        "dependent-b",
-        "dependent-a",
-    ]
-    assert tracker.dependent_uids("source-uid") == [
-        "dependent-b",
-        "dependent-a",
-    ]
+    assert not queue._timer.isActive()
 
 
 def test_tool_graph_structural_mutation_helpers_update_caches() -> None:
@@ -493,7 +134,7 @@ def test_tool_graph_structural_mutation_helpers_update_caches() -> None:
     child_order.reverse()
     assert parent._childtool_indices == ["second", "first"]
 
-    graph.remove_child_rows("parent", 0, 1)
+    graph.remove_child_references("parent", ("second",))
     assert parent._childtool_indices == ["first"]
 
     figure = types.SimpleNamespace(
@@ -551,8 +192,8 @@ def test_tool_graph_structural_mutation_helpers_update_caches() -> None:
     graph.notify_node_change("missing", _ManagedNodeChange.PRESENTATION)
     assert len(node_changes) == change_count
 
-    graph.notify_node_change("child", _ManagedNodeChange.DEPENDENCY_INDEX)
-    assert node_changes[-1] == ("child", _ManagedNodeChange.DEPENDENCY_INDEX)
+    graph.notify_node_change("child", _ManagedNodeChange.PROVENANCE_DISPLAY)
+    assert node_changes[-1] == ("child", _ManagedNodeChange.PROVENANCE_DISPLAY)
 
     graph.notify_node_change("child", _ManagedNodeChange.PRESENTATION)
     assert node_changes[-1] == ("child", _ManagedNodeChange.PRESENTATION)
@@ -754,7 +395,7 @@ def test_childtool_hover_preview_hides_missing_imageitem_pixmap(
             assert uid == "child-1"
             return child_node
 
-        def dependency_status_for_uid(self, uid: str) -> None:
+        def dependency_status_badge_for_uid(self, uid: str) -> None:
             assert uid == "child-1"
             return
 
@@ -1147,7 +788,7 @@ def test_linked_child_imagetool_badge_is_interactive(
         assert dask_rect is None
         assert link_rect is not None
 
-        status_rect, _, _ = delegate._compute_child_status_info(
+        status_rect, _, _ = delegate._compute_dependency_status_info(
             option,
             child_node,
             right_edge=delegate._right_badge_edge(dask_rect, link_rect),
@@ -1159,41 +800,13 @@ def test_linked_child_imagetool_badge_is_interactive(
         )
         assert (
             delegate._badge_at(option, child_index, status_rect.center()).kind
-            == "source_status"
+            == "dependency_status"
         )
 
         editor = QtWidgets.QLineEdit(view)
         qtbot.addWidget(editor)
         delegate.updateEditorGeometry(editor, option, child_index)
         assert editor.geometry().right() < status_rect.left()
-
-        with monkeypatch.context() as patch:
-            patch.setattr(child_node, "_source_auto_update", False)
-            patch.setattr(
-                manager,
-                "dependency_status_for_uid",
-                lambda uid: "changed" if uid == child_uid else None,
-            )
-            dependency_rect, _, _ = delegate._compute_dependency_status_info(
-                option,
-                child_node,
-                right_edge=delegate._right_badge_edge(dask_rect, link_rect),
-            )
-            assert dependency_rect is not None
-            assert dependency_rect.right() < link_rect.left()
-
-            dependency_editor = QtWidgets.QLineEdit(view)
-            qtbot.addWidget(dependency_editor)
-            delegate.updateEditorGeometry(dependency_editor, option, child_index)
-            assert dependency_editor.geometry().right() < dependency_rect.left()
-
-            dependency_canvas = QtGui.QPixmap(option.rect.size())
-            dependency_canvas.fill(QtGui.QColor("white"))
-            dependency_painter = QtGui.QPainter(dependency_canvas)
-            try:
-                delegate.paint(dependency_painter, option, child_index)
-            finally:
-                dependency_painter.end()
 
         delegate._link_icon_cache.clear()
         canvas = QtGui.QPixmap(option.rect.size())
@@ -1655,9 +1268,9 @@ def test_treeview(qtbot, accept_dialog, test_data) -> None:
 
     qtbot.wait_until(erlab.interactive.imagetool.manager.is_running)
 
-    test_data.qshow(manager=manager.manager_index)
-    test_data.qshow(manager=manager.manager_index)
-    qtbot.wait_until(lambda: manager.ntools == 2, timeout=5000)
+    for _ in range(2):
+        manager.add_imagetool(itool(test_data, manager=False, execute=False))
+    assert manager.ntools == 2
 
     manager.raise_()
     manager.activateWindow()
@@ -1667,7 +1280,7 @@ def test_treeview(qtbot, accept_dialog, test_data) -> None:
     first_row_rect = manager.tree_view.visualRect(model.index(0, 0))
 
     # Click on first row
-    qtbot.mousePress(
+    qtbot.mouseClick(
         manager.tree_view.viewport(),
         QtCore.Qt.MouseButton.LeftButton,
         pos=first_row_rect.center(),
@@ -1692,7 +1305,7 @@ def test_treeview(qtbot, accept_dialog, test_data) -> None:
     )
 
 
-def test_childtool_remove_after_tree_clear(
+def test_childtool_remove_during_tree_reset(
     qtbot,
     test_data,
     manager_context: Callable[
@@ -1720,11 +1333,10 @@ def test_childtool_remove_after_tree_clear(
             timeout=5000,
         )
 
-        manager.tree_view.clear_imagetools()
-        assert manager._tool_graph.displayed_indices == []
-
-        # Child destruction callbacks can arrive after top-level rows are reset.
-        manager._remove_childtool(uid)
+        # Child destruction callbacks can arrive while the parent row is absent.
+        with manager.tree_view.bulk_remove_reset((0,)):
+            assert manager._tool_graph.displayed_indices == []
+            manager._remove_childtool(uid)
         qtbot.wait_until(
             lambda: uid not in manager._tool_graph.root_wrappers[0]._childtools,
             timeout=5000,
@@ -1766,7 +1378,6 @@ def test_childtool_info_changed_debounces_manager_details_refresh(
             original_set_metadata_node(node)
 
         monkeypatch.setattr(manager, "_set_metadata_node", _record_metadata_rebuild)
-        manager._details_refresh_queue.set_interval(1)
         child_node = manager._child_node(uid)
         tool._info_text = "updated child info"
         child_node._handle_tool_info_changed()
@@ -1777,10 +1388,10 @@ def test_childtool_info_changed_debounces_manager_details_refresh(
 
         assert "updated child info" not in manager.text_box.toPlainText()
         assert metadata_updates == []
-        assert manager._interaction_gate.pending_keys.count(("node-change", uid)) == 1
+        assert manager._interaction_gate.has_work(("node-change", uid))
         manager._flush_idle_work(force=True)
         assert metadata_updates == []
-        assert manager._details_refresh_queue.pending_uids == {uid}
+        assert manager._details_refresh_queue._timer.isActive()
         qtbot.wait_until(lambda: metadata_updates == [uid], timeout=1000)
         assert metadata_updates == [uid]
         assert "updated child info final" in manager.text_box.toPlainText()
@@ -2018,8 +1629,8 @@ def test_dependency_refresh_batches_contiguous_rows_by_parent(
             manager._tool_graph.root_wrappers[1].uid,
         ]
         monkeypatch.setattr(
-            manager._dependency_tracker,
-            "dependent_uids",
+            manager._operations.graph,
+            "followers",
             lambda uid: (
                 [
                     *root_uids,
@@ -2116,7 +1727,7 @@ def test_derivation_display_rows_are_cached_until_provenance_changes(
         assert wrapper.provenance_revision == provenance_revision + 1
 
 
-def test_derivation_display_rows_track_watched_binding_changes(
+def test_unwatch_keeps_the_child_bound_to_the_same_imagetool(
     qtbot,
     test_data,
     manager_context: Callable[
@@ -2148,19 +1759,21 @@ def test_derivation_display_rows_track_watched_binding_changes(
         child_rows = child.derivation_display_rows
         select_child_tool(manager, child_uid)
         manager._update_info()
-        initial_count = manager.metadata_derivation_list.topLevelItemCount()
+        page = manager.metadata_provenance_page
+        assert parent.uid in page.sources.text()
+        source = page.sources.text()
+        bindings = tuple(manager._operations.graph.update_inputs(child_uid))
+        assert bindings
 
         parent.unwatch()
         manager._flush_idle_work(force=True)
 
         assert parent_rows
         assert parent.derivation_display_rows == ()
-        assert len(child.derivation_display_rows) < len(child_rows)
-        assert (
-            manager.metadata_derivation_list.topLevelItemCount()
-            == len(child.derivation_display_rows)
-            < initial_count
-        )
+        assert tuple(manager._operations.graph.update_inputs(child_uid)) == bindings
+        assert child.derivation_display_rows == child_rows
+        assert page.sources.text() == source
+        assert manager.metadata_derivation_list.topLevelItemCount() == 0
 
 
 def test_derivation_display_rows_track_materialized_imagetool_state(
@@ -2346,8 +1959,8 @@ def test_tool_provenance_spec_is_cached_between_tool_signals(
         assert child_node.displayed_provenance_spec is provenance
         assert child_node.displayed_provenance_spec is provenance
         assert calls == [False, True]
-        _ = child_node.derivation_code
-        _ = child_node.derivation_code
+        child_node._derivation_replay_graph()
+        child_node._derivation_replay_graph()
         assert calls == [False, True, True, True]
         initial_rows = child_node.derivation_display_rows
 
@@ -2449,8 +2062,8 @@ def test_tool_input_change_reindexes_and_refreshes_dependency_metadata(
         manager._flush_idle_work(force=True)
 
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid in manager._dependency_tracker.dependent_uids(first_source.uid)
-        assert uid not in manager._dependency_tracker.dependent_uids(second_source.uid)
+        assert uid in manager._operations.graph.followers(first_source.uid)
+        assert uid not in manager._operations.graph.followers(second_source.uid)
         assert "Inputs" in manager._metadata_detail_labels
 
         rebound_input = manager._lineage_controller._script_input_for_node(
@@ -2464,33 +2077,26 @@ def test_tool_input_change_reindexes_and_refreshes_dependency_metadata(
         )
         tool.set_script_inputs((rebound_input,), primary_input="data")
 
-        assert ("node-change", uid) in manager._interaction_gate.pending_keys
+        assert manager._interaction_gate.has_work(("node-change", uid))
         manager._flush_idle_work(force=True)
-        manager._details_refresh_queue.flush()
+        qtbot.wait_until(lambda: not manager._details_refresh_queue._pending_uids)
 
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid not in manager._dependency_tracker.dependent_uids(first_source.uid)
-        assert uid in manager._dependency_tracker.dependent_uids(second_source.uid)
+        assert uid not in manager._operations.graph.followers(first_source.uid)
+        assert uid in manager._operations.graph.followers(second_source.uid)
         assert "Inputs" in manager._metadata_detail_labels
 
 
 def test_manager_node_change_job_handles_removed_and_figure_nodes() -> None:
     uid = "figure-uid"
-    indexed_uids: list[str] = []
     refreshed_uids: list[str] = []
     manager = types.SimpleNamespace(
         _pending_node_changes={
-            uid: (
-                _ManagedNodeChange.DEPENDENCY_INDEX
-                | _ManagedNodeChange.PROVENANCE_DISPLAY
-            ),
-            "removed-uid": _ManagedNodeChange.DEPENDENCY_INDEX,
+            uid: _ManagedNodeChange.PROVENANCE_DISPLAY,
+            "removed-uid": _ManagedNodeChange.PROVENANCE_DISPLAY,
         },
         _tool_graph=types.SimpleNamespace(
             nodes={uid: types.SimpleNamespace(tool_window=None)}
-        ),
-        _dependency_tracker=types.SimpleNamespace(
-            refs_for_uid=indexed_uids.append,
         ),
         _is_figure_uid=lambda candidate_uid: candidate_uid == uid,
         _schedule_details_refresh=lambda target_uid, **_kwargs: refreshed_uids.append(
@@ -2508,7 +2114,6 @@ def test_manager_node_change_job_handles_removed_and_figure_nodes() -> None:
     )
 
     assert manager._pending_node_changes == {}
-    assert indexed_uids == [uid]
     assert refreshed_uids == [uid]
 
 
@@ -2527,8 +2132,8 @@ def test_manager_signals_do_not_restart_interaction_delay(
 
         activity_calls: list[None] = []
         monkeypatch.setattr(
-            manager,
-            "_note_interaction_activity",
+            manager._interaction_gate,
+            "note_activity",
             lambda: activity_calls.append(None),
         )
 
@@ -2566,7 +2171,8 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
         if operation != "auto_chunk":
             area._auto_chunk()
         area.swap_axes(0, 1)
-        assert wrapper.snapshot_token != wrapper.source_snapshot_token
+        assert area.data.dims == ("eV", "alpha")
+        assert area.displayed_data.dims == test_data.dims
 
         figure_uid = manager.create_figure_from_targets((0,), show=False)
         assert figure_uid is not None
@@ -2576,7 +2182,7 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
         script_inputs = figure.script_inputs
         snapshot_token = wrapper.snapshot_token
         source_snapshot_token = wrapper.source_snapshot_token
-        revision_id = wrapper.revision_id_for_role("source")
+        revision_id = wrapper.revision_id_for_role("displayed")
         original_data = wrapper.current_public_data().copy(deep=True)
         manager._flush_idle_work(force=True)
         manager._workspace_controller._mark_workspace_clean()
@@ -2591,8 +2197,17 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
 
         assert wrapper.snapshot_token == snapshot_token
         assert wrapper.source_snapshot_token == source_snapshot_token
-        assert wrapper.current_revision_id == revision_id
-        assert wrapper.revision_id_for_role("source") == revision_id
+        # Calculations need the new chunks. Existing figures still show the
+        # same values on the same axes and keep their snapshot references.
+        graph = manager._operations.graph
+        current = graph.source_revision(wrapper.uid)
+        assert wrapper.current_revision_id == current
+        assert wrapper.revision_id_for_role("displayed") == current
+        assert current != revision_id
+        assert graph.revision(current).producer.revisions_by_slot() == {
+            "data": revision_id
+        }
+        assert graph.data(current).chunks == area.displayed_data.chunks
         assert manager._workspace_state.dirty_data == {wrapper.uid}
         assert figure.script_inputs == script_inputs
         assert figure_node.source_state == "fresh"
@@ -2727,21 +2342,25 @@ def test_copy_full_code_materializes_tool_provenance_on_demand(
         assert child_node.passive_displayed_provenance_spec is None
         assert calls == [False]
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid in manager._dependency_tracker.dependent_uids(source_node.uid)
+        assert uid in manager._operations.graph.followers(source_node.uid)
 
         select_child_tool(manager, uid)
-        assert manager._metadata_full_code_available
-        assert calls == [False, True]
+        page = manager.metadata_provenance_page
+        assert page.steps.topLevelItemCount() == 0
+        assert (
+            page.contextMenuPolicy() == QtCore.Qt.ContextMenuPolicy.ActionsContextMenu
+        )
+        action = manager._metadata_copy_full_action
+        assert action in page.actions()
+        assert action.isVisible()
+        assert calls == [False]
 
-        menu = manager._build_metadata_derivation_menu(include_row_actions=False)
-        assert menu is not None
-        assert manager._metadata_copy_full_action in menu.actions()
-        manager._metadata_copy_full_action.trigger()
+        action.trigger()
         manager._flush_idle_work(force=True)
 
-        assert calls == [False, True, True]
+        assert calls == [False, True]
         assert manager.dependency_status_for_uid(uid) == "current"
-        assert uid in manager._dependency_tracker.dependent_uids(source_node.uid)
+        assert uid in manager._operations.graph.followers(source_node.uid)
         namespace: dict[str, object] = {}
         exec(copied[0], namespace)  # noqa: S102
         assert namespace["derived"] == 2
@@ -2785,10 +2404,15 @@ def test_full_tool_provenance_promotion_refreshes_cached_derivation(
         assert calls == [False]
 
         select_child_tool(manager, uid)
+        assert calls == [False]
+        assert manager.metadata_derivation_list.topLevelItemCount() == 0
 
+        assert child_node.displayed_provenance_spec is provenance
+        qtbot.wait_until(
+            lambda: manager.metadata_derivation_list.topLevelItemCount() > 0
+        )
         assert calls == [False, True]
         assert child_node.derivation_display_rows
-        assert manager.metadata_derivation_list.topLevelItemCount() > 0
 
 
 def test_repeated_stale_propagation_does_not_refresh_unchanged_child(
@@ -2806,7 +2430,6 @@ def test_repeated_stale_propagation_does_not_refresh_unchanged_child(
 
         tool = _InfoRefreshTool(test_data, source_spec=full_data())
         uid = manager.add_childtool(tool, script_inputs={"data": 0}, show=False)
-        root = manager._tool_graph.root_wrappers[0]
         refreshed_uids: list[str | None] = []
         info_changes: list[None] = []
         tool.sigInfoChanged.connect(lambda: info_changes.append(None))
@@ -2816,14 +2439,14 @@ def test_repeated_stale_propagation_does_not_refresh_unchanged_child(
             lambda target_uid=None: refreshed_uids.append(target_uid),
         )
 
-        manager._lineage_controller._propagate_source_state_from_uid(root.uid, "stale")
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
         assert tool.source_state == "stale"
         assert uid in refreshed_uids
         assert info_changes == [None]
 
         refreshed_uids.clear()
         info_changes.clear()
-        manager._lineage_controller._propagate_source_state_from_uid(root.uid, "stale")
+        tool.set_script_inputs(tool.script_inputs, primary_input="data", state="stale")
         assert refreshed_uids == []
         assert info_changes == []
 
@@ -2892,17 +2515,17 @@ def test_manager_idle_queue_deduplicates_and_waits_for_idle(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         calls: list[str] = []
 
-        manager._note_interaction_activity()
+        manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "work"), lambda: calls.append("old"))
         manager._queue_idle_work(("test", "work"), lambda: calls.append("new"))
 
         assert calls == []
-        assert manager._interaction_gate.pending_keys == (("test", "work"),)
+        assert tuple(manager._interaction_gate._pending_work) == (("test", "work"),)
         qtbot.wait_until(lambda: calls == ["new"], timeout=1000)
-        assert manager._interaction_gate.pending_keys == ()
+        assert not manager._interaction_gate._pending_work
 
 
 def test_manager_idle_queue_stops_when_activity_resumes(
@@ -2916,18 +2539,18 @@ def test_manager_idle_queue_stops_when_activity_resumes(
 
         def first_callback() -> None:
             calls.append("first")
-            manager._note_interaction_activity()
+            manager._interaction_gate.note_activity()
 
         manager._queue_idle_work(("test", "first"), first_callback)
         manager._queue_idle_work(("test", "second"), lambda: calls.append("second"))
 
         qtbot.wait_until(lambda: calls == ["first"], timeout=1000)
-        assert manager._interaction_gate.pending_keys == (("test", "second"),)
+        assert tuple(manager._interaction_gate._pending_work) == (("test", "second"),)
 
         manager._flush_idle_work(force=True)
 
         assert calls == ["first", "second"]
-        assert manager._interaction_gate.pending_keys == ()
+        assert not manager._interaction_gate._pending_work
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["idle", "forced"])
@@ -2956,8 +2579,8 @@ def test_manager_work_batch_defers_replaced_work(
                 gate._run_pending_work()
 
         if forced:
-            gate.set_quiet_interval(60_000)
-            manager._note_interaction_activity()
+            gate._quiet_timer.setInterval(60_000)
+            manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "first"), replace_second_callback)
         manager._queue_idle_work(
             ("test", "second"),
@@ -2967,12 +2590,12 @@ def test_manager_work_batch_defers_replaced_work(
         flush_batch()
 
         assert calls == ["first"]
-        assert gate.pending_keys == (("test", "second"),)
+        assert tuple(gate._pending_work) == (("test", "second"),)
 
         flush_batch()
 
         assert calls == ["first", "new"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
 
 def test_manager_idle_batch_does_not_snapshot_full_backlog(
@@ -2998,11 +2621,11 @@ def test_manager_idle_batch_does_not_snapshot_full_backlog(
         gate._run_pending_work()
 
         assert calls == ["first", "second"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
         manager._queue_idle_work(("test", "discarded"), pytest.fail)
         gate.discard_work(("test", "discarded"))
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
         def discard_remaining_work() -> None:
             calls.append("discard")
@@ -3014,7 +2637,7 @@ def test_manager_idle_batch_does_not_snapshot_full_backlog(
         gate._run_pending_work()
 
         assert calls == ["first", "second", "discard"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["idle", "forced"])
@@ -3043,20 +2666,20 @@ def test_manager_work_batch_defers_same_callback_replacement(
                 gate._run_pending_work()
 
         if forced:
-            gate.set_quiet_interval(60_000)
-            manager._note_interaction_activity()
+            gate._quiet_timer.setInterval(60_000)
+            manager._interaction_gate.note_activity()
         manager._queue_idle_work(("test", "first"), replace_second_callback)
         manager._queue_idle_work(("test", "second"), second_callback)
 
         flush_batch()
 
         assert calls == ["first"]
-        assert gate.pending_keys == (("test", "second"),)
+        assert tuple(gate._pending_work) == (("test", "second"),)
 
         flush_batch()
 
         assert calls == ["first", "second"]
-        assert gate.pending_keys == ()
+        assert not gate._pending_work
 
 
 def test_manager_idle_queue_perf_timing_logs(
@@ -3083,7 +2706,7 @@ def test_manager_idle_queue_perf_timing_logs(
         )
 
 
-def test_childtool_data_changed_deduplicates_descendant_refresh(
+def test_childtool_data_changed_coalesces_view_updates(
     qtbot,
     monkeypatch,
     test_data,
@@ -3104,13 +2727,7 @@ def test_childtool_data_changed_deduplicates_descendant_refresh(
         )
         manager._workspace_controller._mark_workspace_clean()
 
-        propagated_uids: list[str] = []
         refreshed_uids: list[str | None] = []
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_propagate_source_change_from_uid",
-            lambda changed_uid: propagated_uids.append(changed_uid),
-        )
         monkeypatch.setattr(
             manager.tree_view,
             "refresh",
@@ -3123,22 +2740,12 @@ def test_childtool_data_changed_deduplicates_descendant_refresh(
         child_node._handle_tool_data_changed()
 
         assert manager._workspace_state.dirty_data == {uid}
-        assert propagated_uids == []
         assert refreshed_uids == []
-        assert (
-            manager._interaction_gate.pending_keys.count(
-                ("snapshot-token-refresh", uid)
-            )
-            == 1
-        )
-        assert (
-            manager._interaction_gate.pending_keys.count(("tool-data-refresh", uid))
-            == 1
-        )
+        assert manager._interaction_gate.has_work(("snapshot-token-refresh", uid))
+        assert not manager._operations.graph.has_pending_refreshes
 
         manager._flush_idle_work(force=True)
 
-        assert propagated_uids == [uid]
         assert refreshed_uids == [uid]
 
 
@@ -3162,10 +2769,7 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
             timeout=5000,
         )
         select_child_tool(manager, uid)
-        qtbot.wait_until(
-            lambda: not manager._interaction_gate.pending_keys,
-            timeout=5000,
-        )
+        wait_for_idle_work(qtbot, manager)
 
         metadata_updates: list[str] = []
         original_set_metadata_node = manager._set_metadata_node
@@ -3175,13 +2779,7 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
             original_set_metadata_node(node)
 
         monkeypatch.setattr(manager, "_set_metadata_node", _record_metadata_rebuild)
-        monkeypatch.setattr(
-            manager._lineage_controller,
-            "_propagate_source_change_from_uid",
-            lambda _uid: None,
-        )
-        manager._interaction_gate.set_quiet_interval(60_000)
-        manager._note_interaction_activity()
+        manager._interaction_gate.note_activity()
 
         child_node = manager._child_node(uid)
         child_node._handle_tool_info_changed()
@@ -3193,10 +2791,9 @@ def test_childtool_update_burst_rebuilds_selected_details_once(
         manager._flush_idle_work(force=True)
         manager._flush_idle_work(force=True)
         assert metadata_updates == []
-        assert manager._details_refresh_queue.pending_uids == {uid}
+        assert manager._details_refresh_queue._timer.isActive()
 
-        manager._details_refresh_queue.flush()
-        assert metadata_updates == [uid]
+        qtbot.wait_until(lambda: metadata_updates == [uid])
 
 
 def test_manager_interaction_gate_tracks_key_and_editor_focus_events(
@@ -3206,7 +2803,7 @@ def test_manager_interaction_gate_tracks_key_and_editor_focus_events(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         key_event = QtGui.QKeyEvent(
             QtCore.QEvent.Type.KeyPress,
             QtCore.Qt.Key.Key_A,
@@ -3215,15 +2812,15 @@ def test_manager_interaction_gate_tracks_key_and_editor_focus_events(
         )
         QtWidgets.QApplication.sendEvent(manager, key_event)
 
-        assert manager._interaction_active
-        qtbot.wait_until(lambda: not manager._interaction_active, timeout=1000)
+        assert manager._interaction_gate.is_active
+        qtbot.wait_until(lambda: not manager._interaction_gate.is_active, timeout=1000)
 
         edit = QtWidgets.QLineEdit(manager)
         qtbot.addWidget(edit)
         focus_event = QtGui.QFocusEvent(QtCore.QEvent.Type.FocusIn)
         QtWidgets.QApplication.sendEvent(edit, focus_event)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
 
 
 def _send_mouse_event(
@@ -3254,7 +2851,7 @@ def test_manager_interaction_gate_waits_for_mouse_button_release(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3265,13 +2862,15 @@ def test_manager_interaction_gate_waits_for_mouse_button_release(
         manager._queue_idle_work(("test", "mouse-hold"), lambda: calls.append("done"))
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
-        assert manager._interaction_gate.pending_keys == (("test", "mouse-hold"),)
+        assert tuple(manager._interaction_gate._pending_work) == (
+            ("test", "mouse-hold"),
+        )
 
         qtbot.mouseRelease(spin, QtCore.Qt.MouseButton.LeftButton)
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_waits_for_double_click_release(
@@ -3281,7 +2880,7 @@ def test_manager_interaction_gate_waits_for_double_click_release(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3311,7 +2910,7 @@ def test_manager_interaction_gate_waits_for_double_click_release(
         )
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         _send_mouse_event(
@@ -3321,7 +2920,7 @@ def test_manager_interaction_gate_waits_for_double_click_release(
             QtCore.Qt.MouseButton.NoButton,
         )
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_keeps_hold_until_outside_release(
@@ -3331,7 +2930,7 @@ def test_manager_interaction_gate_keeps_hold_until_outside_release(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3354,7 +2953,7 @@ def test_manager_interaction_gate_keeps_hold_until_outside_release(
         )
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         _send_mouse_event(
@@ -3364,7 +2963,7 @@ def test_manager_interaction_gate_keeps_hold_until_outside_release(
             QtCore.Qt.MouseButton.NoButton,
         )
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 @pytest.mark.parametrize(
@@ -3382,7 +2981,7 @@ def test_manager_interaction_gate_cancels_lost_mouse_hold(
     cancel_event_type: QtCore.QEvent.Type,
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3407,7 +3006,7 @@ def test_manager_interaction_gate_cancels_lost_mouse_hold(
         QtWidgets.QApplication.sendEvent(event_target, QtCore.QEvent(cancel_event_type))
 
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_releases_hold_with_registered_window(
@@ -3417,7 +3016,7 @@ def test_manager_interaction_gate_releases_hold_with_registered_window(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         held_root = QtWidgets.QWidget()
         held_spin = QtWidgets.QSpinBox(held_root)
         unrelated_root = QtWidgets.QWidget()
@@ -3442,12 +3041,12 @@ def test_manager_interaction_gate_releases_hold_with_registered_window(
         manager._unregister_interaction_window(unrelated_root)
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         manager._unregister_interaction_window(held_root)
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_releases_hold_when_window_is_deleted(
@@ -3457,7 +3056,7 @@ def test_manager_interaction_gate_releases_hold_when_window_is_deleted(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         held_root = QtWidgets.QWidget()
         held_spin = QtWidgets.QSpinBox(held_root)
         qtbot.addWidget(held_root)
@@ -3482,7 +3081,7 @@ def test_manager_interaction_gate_releases_hold_when_window_is_deleted(
 
         assert not erlab.interactive.utils.qt_is_valid(held_root)
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
         manager._unregister_interaction_window(held_root)
 
 
@@ -3493,7 +3092,7 @@ def test_manager_interaction_gate_tracks_each_pressed_mouse_button(
     ],
 ) -> None:
     with manager_context() as manager:
-        manager._interaction_gate.set_quiet_interval(1)
+        manager._interaction_gate._quiet_timer.setInterval(1)
         spin = QtWidgets.QSpinBox(manager)
         qtbot.addWidget(spin)
         spin.show()
@@ -3523,7 +3122,7 @@ def test_manager_interaction_gate_tracks_each_pressed_mouse_button(
         )
         qtbot.wait(10)
 
-        assert manager._interaction_active
+        assert manager._interaction_gate.is_active
         assert calls == []
 
         _send_mouse_event(
@@ -3533,7 +3132,7 @@ def test_manager_interaction_gate_tracks_each_pressed_mouse_button(
             QtCore.Qt.MouseButton.NoButton,
         )
         qtbot.wait_until(lambda: calls == ["done"], timeout=1000)
-        assert not manager._interaction_active
+        assert not manager._interaction_gate.is_active
 
 
 def test_manager_interaction_gate_skips_membership_for_irrelevant_events(
@@ -3649,12 +3248,11 @@ def test_childtool_info_changed_for_unselected_node_keeps_visible_details(
         select_tools(manager, [0])
         manager._update_info()
         visible_html = manager.text_box.toHtml()
-        manager._details_refresh_queue.set_interval(1)
 
         tool.emit_info_text("updated child info")
 
-        assert manager._details_refresh_queue.pending_uids == frozenset()
-        assert not manager._details_refresh_queue.is_active()
+        wait_for_idle_work(qtbot, manager)
+        assert not manager._details_refresh_queue._timer.isActive()
         assert manager.text_box.toHtml() == visible_html
         assert "updated child info" not in manager.text_box.toPlainText()
 
@@ -3738,72 +3336,35 @@ def test_root_imagetool_repeated_history_changes_mark_state_dirty_once(
         assert modified_calls == [True]
 
 
-def test_remove_imagetool_removes_childtools() -> None:
-    uid = "child-uid-0"
-    removed_uids: list[str] = []
-    removed_rows: list[int] = []
-    refresh_calls: list[None] = []
-    cleared_dependency_uids: list[str] = []
-    canceled_node_change_uids: list[str] = []
+def test_remove_imagetool_removes_childtools(manager_context) -> None:
+    data = xr.DataArray(np.ones((3, 4)), dims=("x", "y"))
+    with manager_context() as manager:
+        parent = itool(data, manager=False, execute=False)
+        manager.add_imagetool(parent, show=False)
+        root = manager._node_for_target(0)
+        child_uid = manager.add_imagetool_child(
+            itool(data, manager=False, execute=False),
+            0,
+            source_spec=full_data(),
+            show=False,
+        )
+        manager._operations.observe(root)
+        graph = manager._operations.graph
+        assert root.uid in graph
+        assert graph.checkpoint_ids
+        assert manager._provenance_revisions.revision_ids
+        assert child_uid in manager._tool_graph.nodes
+        assert manager.tree_view.model().rowCount() == 1
 
-    class _DummyWrapper:
-        def __init__(self):
-            self.uid = "root-uid-0"
-            self._childtool_indices = [uid]
-            self.workspace_link_key = None
-            self.disposed = False
-            self.deleted = False
-
-        def dispose(self):
-            self.disposed = True
-            return True
-
-        def deleteLater(self):
-            self.deleted = True
-
-    wrapper = _DummyWrapper()
-    tool_graph = _ManagerToolGraph()
-    tool_graph.root_wrappers[0] = wrapper
-    tool_graph.nodes[wrapper.uid] = wrapper
-    manager = types.SimpleNamespace(
-        _tool_graph=tool_graph,
-        _provenance_revisions=_ProvenanceRevisionStore(),
-        _workspace_controller=types.SimpleNamespace(
-            local_provenance_change=contextlib.nullcontext
-        ),
-        _bulk_remove_depth=0,
-        _cancel_managed_node_change=canceled_node_change_uids.append,
-        _mark_removed_subtree_dirty=lambda _uid: None,
-        _mark_singleton_workspace_link_groups_dirty=lambda _link_keys: None,
-        _remove_uid_target=lambda child_uid, **_kwargs: (
-            removed_uids.append(child_uid) or {child_uid}
-        ),
-        _refresh_dependency_dependents=lambda _uid: None,
-        _figure_workflows=types.SimpleNamespace(
-            _refresh_figure_source_controls=lambda: refresh_calls.append(None)
-        ),
-        _dependency_tracker=types.SimpleNamespace(
-            clear_uid=cleared_dependency_uids.append
-        ),
-        _workspace_state=types.SimpleNamespace(
-            closing_document=False,
-            loading_depth=0,
-        ),
-        tree_view=types.SimpleNamespace(
-            imagetool_removed=lambda index: removed_rows.append(index)
-        ),
-    )
-
-    assert ImageToolManager._remove_imagetool(manager, 0, preflight=False)
-    assert removed_uids == [uid]
-    assert removed_rows == [0]
-    assert refresh_calls == [None]
-    assert cleared_dependency_uids == [wrapper.uid]
-    assert canceled_node_change_uids == [wrapper.uid]
-    assert wrapper.disposed
-    assert wrapper.deleted
-    assert manager._tool_graph.root_wrappers == {}
-    assert manager._tool_graph.nodes == {}
+        assert manager._remove_imagetool(0, preflight=False)
+        assert not manager._tool_graph.nodes
+        assert not manager._tool_graph.root_wrappers
+        assert manager.tree_view.model().rowCount() == 0
+        assert not manager._operations.graph.followers(root.uid)
+        assert not manager._pending_node_changes
+        assert not graph.entry_ids
+        assert not graph.checkpoint_ids
+        assert not manager._provenance_revisions.revision_ids
 
 
 def test_remove_imagetools_deduplicates_explicit_child_uids() -> None:
@@ -4513,7 +4074,7 @@ def test_manager_file_open_uses_selected_dataset_variable(
     def _select_second(data, parent=None):
         assert parent is not None
         return (
-            imagetool_viewer_state._PreparedInputData(
+            _PreparedInputData(
                 data=data["second"],
                 selection=selection,
                 source_ndim=data["second"].ndim,
@@ -4557,6 +4118,11 @@ def test_manager_file_open_uses_selected_dataset_variable(
             tool.slicer_area.reload()
 
         xr.testing.assert_identical(tool.slicer_area.data, updated_second)
+        # The next read must keep both the callable and the selected variable.
+        tool.slicer_area._load_func = None
+        datasets["current"]["second"] = updated_second + 1
+        assert tool.slicer_area._reload()
+        xr.testing.assert_identical(tool.slicer_area.data, updated_second + 1)
 
 
 @pytest.mark.parametrize("case", ["cancel", "selection_error", "failed_reject"])
@@ -4629,7 +4195,7 @@ def test_manager_multifile_handler_selection_failure_branches(
             "_select_input_dataarrays",
             lambda _data, _parent: None,
         )
-        handler._on_loaded(file_path, data)
+        handler._on_loaded(file_path, data, None)
 
         assert handler.canceled == [file_path]
         assert finished == [([], [file_path], [])]
@@ -4643,7 +4209,7 @@ def test_manager_multifile_handler_selection_failure_branches(
             "_select_input_dataarrays",
             _raise_selection_error,
         )
-        handler._on_loaded(file_path, data)
+        handler._on_loaded(file_path, data, None)
 
         assert handler.failed == [file_path]
         assert finished == [([], [], [file_path])]
@@ -4706,7 +4272,7 @@ def test_manager_multifile_handler_records_delivery_result(
         handler, "_on_failed", lambda path, _details: handler.failed.append(path)
     )
 
-    handler._deliver_and_queue(file_path, (prepared,))
+    handler._deliver_and_queue(file_path, (prepared,), None)
 
     assert (file_path in handler.loaded) is loaded
     assert (file_path in handler.failed) is failed
@@ -4987,11 +4553,17 @@ def test_manager_file_loads_with_loader_extensions(
         with qtbot.wait_signal(slicer_area.sigDataChanged, timeout=10000):
             slicer_area.reload()
         assert float(slicer_area._data["gui_extra"]) == 7.0
+        assert slicer_area._file_path == file_path
+        assert slicer_area._load_func[1]["loader_extensions"] == {
+            "additional_coords": {"gui_extra": 7.0}
+        }
 
         tree = manager._workspace_controller.saving._to_datatree()
         manager.remove_all_tools()
         qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
-        accept_dialog(lambda: manager._from_datatree(tree))
+        accept_dialog(
+            lambda: manager._workspace_controller.loading._from_datatree(tree)
+        )
         qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
 
         restored_area = manager.get_imagetool(0).slicer_area
@@ -5196,7 +4768,7 @@ def test_manager_child_imagetool_dask_badge(
 
         _, dask_rect, _, _ = delegate._compute_icons_info(child_option, child_node)
         assert dask_rect is not None
-        status_rect, _, _ = delegate._compute_child_status_info(
+        status_rect, _, _ = delegate._compute_dependency_status_info(
             child_option, child_node, right_edge=dask_rect.left()
         )
         assert status_rect is not None
@@ -5215,7 +4787,7 @@ def test_manager_child_imagetool_dask_badge(
             child_option, child_index, status_rect.center()
         )
         assert status_badge is not None
-        assert status_badge.kind == "source_status"
+        assert status_badge.kind == "dependency_status"
 
         text = None
 
@@ -5333,13 +4905,13 @@ def test_manager_badge_hit_testing_edge_paths(
             is None
         )
         view._handle_badge_click(
-            missing_child_index, _RowBadge("source_status", QtCore.QRect(), "")
+            missing_child_index, _RowBadge("dependency_status", QtCore.QRect(), "")
         )
         for kind in ("dask", "link", "watched"):
             view._handle_badge_click(
                 missing_child_index, _RowBadge(kind, QtCore.QRect(), "")
             )
-        for kind in ("tool_type", "source_status"):
+        for kind in ("tool_type", "dependency_status"):
             view._handle_badge_click(index, _RowBadge(kind, QtCore.QRect(), ""))
 
         def _left_release(pos: QtCore.QPoint) -> QtGui.QMouseEvent:
@@ -5424,6 +4996,6 @@ def test_manager_badge_hit_testing_edge_paths(
             lambda *, parent: source_dialog_parents.append(parent),
         )
         view._handle_badge_click(
-            child_index, _RowBadge("source_status", QtCore.QRect(), "")
+            child_index, _RowBadge("dependency_status", QtCore.QRect(), "")
         )
         assert source_dialog_parents == [manager]

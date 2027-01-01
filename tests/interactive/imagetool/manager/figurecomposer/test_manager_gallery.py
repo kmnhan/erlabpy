@@ -18,6 +18,8 @@ import erlab.interactive.imagetool.manager._workspace._figure_repair as figure_r
 import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.utils
+from erlab._provenance._model import FileDataSelection
+from erlab._provenance._revisions import _RevisionCheckpointSource
 from erlab.interactive import _persistence_constants
 from erlab.interactive._figurecomposer import (
     FigureComposerTool,
@@ -27,13 +29,19 @@ from erlab.interactive._figurecomposer import (
     FigureSubplotsState,
 )
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import FileDataSelection
 from erlab.interactive.imagetool.manager._figurecomposer import _collection
+from tests.interactive.imagetool.manager.figurecomposer._common import (
+    _materialized_figure_tool,
+    _restored_figure_composer_from_netcdf,
+    _selection_shortcut_sequences,
+    _SourcePickerDummyTool,
+)
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     activate_widget_shortcut,
     adopt_workspace_path,
     copy_full_code_for_uid,
+    metadata_items,
     select_child_tool,
     select_tools,
     trigger_menu_action,
@@ -41,13 +49,7 @@ from tests.interactive.imagetool.manager.helpers import (
 from tests.interactive.imagetool.manager.workspace._support import (
     _current_workspace_payload_path,
     _request_workspace_save_as_and_wait,
-)
-
-from ._common import (
-    _materialized_figure_tool,
-    _restored_figure_composer_from_netcdf,
-    _selection_shortcut_sequences,
-    _SourcePickerDummyTool,
+    assert_numpy_backed,
 )
 
 
@@ -122,21 +124,14 @@ def test_selected_figure_details_track_root_reindexing(
         assert figure_uid is not None
         manager._figure_collection.select_uid(figure_uid)
 
-        def _derivation_labels() -> list[str]:
-            return [
-                item.text(0)
-                for row in range(manager.metadata_derivation_list.topLevelItemCount())
-                if (item := manager.metadata_derivation_list.topLevelItem(row))
-                is not None
-            ]
-
-        assert any("ImageTool 2" in label for label in _derivation_labels())
+        sources = manager.metadata_provenance_page.sources
+        assert "2 · line" in sources.text()
 
         manager.reindex()
         manager._flush_idle_work(force=True)
 
-        assert any("ImageTool 1" in label for label in _derivation_labels())
-        assert not any("ImageTool 2" in label for label in _derivation_labels())
+        assert "1 · line" in sources.text()
+        assert "2 · line" not in sources.text()
 
 
 def test_manager_windows_figure_activation_preserves_resized_geometry(
@@ -1371,18 +1366,12 @@ def test_manager_copy_full_code_for_file_backed_figure_composer_sources(
         manager.tree_view.clearSelection()
         select_child_tool(manager, figure_uid)
         manager._update_info(uid=figure_uid)
-        assert manager.metadata_derivation_list.topLevelItemCount() == 4
-        assert manager.metadata_derivation_list.count() == 4
-        assert manager.metadata_derivation_list.conceptual_count() == 6
-        child_counts: list[int] = []
-        for row in range(manager.metadata_derivation_list.topLevelItemCount()):
-            item = manager.metadata_derivation_list.topLevelItem(row)
+        tree = manager.metadata_derivation_list
+        assert tree.topLevelItemCount() == 3
+        for row in (0, 1):
+            item = tree.topLevelItem(row)
             assert item is not None
-            child_counts.append(item.childCount())
-        assert child_counts == [0, 0, 0, 0]
-        for row in (1, 2):
-            item = manager.metadata_derivation_list.topLevelItem(row)
-            assert item is not None
+            assert item.childCount() == 0
             item.setExpanded(True)
             assert item.childCount() == 1
 
@@ -1563,7 +1552,7 @@ def test_manager_copy_full_code_for_memory_figure_reports_unavailable(
         manager.tree_view.clearSelection()
         select_child_tool(manager, figure_uid)
         manager._update_info(uid=figure_uid)
-        assert manager.metadata_derivation_list.conceptual_count() == 3
+        assert len(metadata_items(manager.metadata_derivation_list)) == 1
 
         copied: list[str] = []
         monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
@@ -1612,15 +1601,15 @@ def test_manager_workspace_figure_sources_save_as_references(
 
         tree = manager._workspace_controller.saving._to_datatree()
         try:
-            ds = typing.cast(
-                "xr.DataTree", tree[f"figures/{figure_uid}/tool"]
-            ).to_dataset(inherit=False)
+            figure = typing.cast("xr.DataTree", tree[f"figures/{figure_uid}/tool"])
+            ds = figure.to_dataset(inherit=False)
             references = json.loads(
                 ds.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR]
             )
 
             assert _persistence_constants.SAVED_TOOL_DATA_NAME in references
             assert "second" in references
+            assert all("source" not in ref for ref in references.values())
             assert ds[_persistence_constants.SAVED_TOOL_DATA_NAME].size == 0
             assert ds["second"].size == 0
             assert workspace_arrays._workspace_dataset_can_write_h5py(ds)
@@ -1653,13 +1642,25 @@ def test_manager_workspace_figure_sources_save_as_references(
             )
             assert saved_ds is not None
             assert "second" in saved_ds
+            assert (
+                FigureComposerTool._saved_tool_data_references(saved_ds) == references
+            )
 
             manager.remove_all_tools()
             qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
 
-            assert manager._from_datatree(
+            # Older writers repeated each source name inside its reference.
+            references[_persistence_constants.SAVED_TOOL_DATA_NAME]["source"] = "first"
+            references["second"]["source"] = "second"
+            figure.attrs[_persistence_constants.TOOL_DATA_REFERENCES_ATTR] = json.dumps(
+                references
+            )
+            assert manager._workspace_controller.loading._from_datatree(
                 tree, replace=True, mark_dirty=False, select=False
             )
+            legacy = _materialized_figure_tool(manager, figure_uid)
+            xr.testing.assert_identical(legacy.source_data()["first"], first)
+            xr.testing.assert_identical(legacy.source_data()["second"], second)
             manager.remove_all_tools()
             qtbot.wait_until(lambda: manager.ntools == 0, timeout=5000)
             assert manager._workspace_controller.loading._load_workspace_file(
@@ -1781,6 +1782,7 @@ def test_manager_workspace_save_repairs_embedded_figure_sources(
             references = FigureComposerTool._saved_tool_data_references(saved)
             assert len(references) == 2
             for reference in references.values():
+                assert "source" not in reference
                 source_node = manager._tool_graph.nodes[reference["node_uid"]]
                 assert reference["node_snapshot_token"] == source_node.snapshot_token
             assert saved.attrs["tool_state"] == saved_states[uid]
@@ -2003,7 +2005,7 @@ def test_manager_figure_workspace_reference_helper_edges(
             raise RuntimeError("unavailable")
 
         with monkeypatch.context() as context:
-            context.setattr(root_node, "data_for_role", unavailable_data)
+            context.setattr(root_node, "_window_data", unavailable_data)
             assert not controller._tool_data_reference_matches_current_data(
                 current_reference,
                 data,
@@ -2055,42 +2057,11 @@ def test_manager_figure_workspace_reference_helper_edges(
             frozenset(manager._tool_graph.nodes)
         )
 
-        assert (
-            loader._saved_workspace_reference_source_data(
-                figure_node,
-                snapshot_token=stale_revision,
-                data_role="displayed",
-                owner_node=None,
-                reference_datasets={},
-            )
-            is None
-        )
-        assert (
-            loader._saved_workspace_reference_source_data(
-                root_node,
-                snapshot_token=stale_revision,
-                data_role="displayed",
-                owner_node=None,
-                reference_datasets={},
-            )
-            is None
-        )
-
         workspace_path = tmp_path / "reference-helper-edges.itws"
         saver._save_workspace_document(workspace_path)
         adopt_workspace_path(manager, workspace_path)
         reference_datasets: dict[tuple[Path, str], xr.Dataset] = {}
         try:
-            assert (
-                loader._saved_workspace_reference_source_data(
-                    root_node,
-                    snapshot_token=stale_revision,
-                    data_role="displayed",
-                    owner_node=figure_node,
-                    reference_datasets=reference_datasets,
-                )
-                is None
-            )
             _parent_data, resolver = loader._workspace_tool_restore_references(
                 xr.Dataset(),
                 parent_target=None,
@@ -2107,20 +2078,16 @@ def test_manager_figure_workspace_reference_helper_edges(
                 ),
                 root_node.data_for_role("displayed"),
             )
-            xr.testing.assert_identical(
-                resolver(
-                    {
-                        **current_reference,
-                        "node_snapshot_token": stale_revision,
-                    }
-                ),
-                root_node.data_for_role("displayed"),
+            assert (
+                resolver({**current_reference, "node_snapshot_token": stale_revision})
+                is None
             )
+            assert resolver({**current_reference, "node_snapshot_token": ""}) is None
         finally:
             loader._close_workspace_reference_datasets(reference_datasets)
 
 
-def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
+def test_manager_workspace_keeps_figure_reference_after_axis_swap(
     qtbot,
     monkeypatch,
     tmp_path: Path,
@@ -2182,8 +2149,9 @@ def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
 
         root.slicer_area.transpose_main_image()
 
-        assert root_node.data_for_role("displayed").dims == ("eV", "kx")
-        assert root_node.snapshot_token != source_state.node_snapshot_token
+        xr.testing.assert_identical(root.slicer_area.data, data.T)
+        xr.testing.assert_identical(root_node.data_for_role("displayed"), data)
+        assert root_node.snapshot_token == source_state.node_snapshot_token
         assert figure_tool.source_data()[primary_source].dims == data.dims
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
@@ -2196,11 +2164,7 @@ def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
         rewritten_references = FigureComposerTool._saved_tool_data_references(
             rewritten_figure
         )
-        assert _persistence_constants.SAVED_TOOL_DATA_NAME not in rewritten_references
-        assert (
-            rewritten_figure[_persistence_constants.SAVED_TOOL_DATA_NAME].size
-            == data.size
-        )
+        assert rewritten_references == saved_references
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace_path,
             replace=True,
@@ -2209,6 +2173,7 @@ def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
             select=False,
         )
 
+        xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, data.T)
         restored = _materialized_figure_tool(manager, figure_uid)
         restored_source = restored.source_data()[restored.tool_status.primary_source]
         xr.testing.assert_identical(restored_source, data)
@@ -2257,7 +2222,7 @@ def test_manager_failed_save_keeps_last_saved_figure_references(
         assert _persistence_constants.SAVED_TOOL_DATA_NAME in saved_references
         manager._workspace_controller._mark_workspace_clean()
 
-        root.slicer_area.transpose_main_image()
+        root.slicer_area.replace_source_data(data.T)
 
         def _raise_write_error(*_args, **_kwargs) -> None:
             raise RuntimeError("write failed")
@@ -2309,7 +2274,7 @@ def test_manager_save_as_preserves_figure_source_snapshot(
         adopt_workspace_path(manager, source_path)
         manager._workspace_controller._mark_workspace_clean()
 
-        root.slicer_area.transpose_main_image()
+        root.slicer_area.replace_source_data(data.T)
         target_path = tmp_path / "full-save-target.itws"
         manager._workspace_controller.saving._save_workspace_document(target_path)
 
@@ -2334,6 +2299,62 @@ def test_manager_save_as_preserves_figure_source_snapshot(
         )
         restored = _materialized_figure_tool(manager, figure_uid)
         xr.testing.assert_identical(restored.source_data()[source_name], data)
+
+
+@pytest.mark.parametrize("embedded", [False, True], ids=["reference", "snapshot"])
+def test_imported_hidden_figure_refreshes_from_its_own_scan(
+    tmp_path, manager_context, monkeypatch, embedded
+) -> None:
+    original = tmp_path / "figure.itws"
+    combined = tmp_path / "combined.itws"
+    scan = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        coords={"x": np.arange(3.0), "y": np.arange(4.0)},
+        name="scan",
+    )
+    with manager_context() as manager:
+        manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
+        saved_uid = manager._node_for_target(0).uid
+        manager.create_figure_from_targets((0,), show=False)
+        if embedded:
+            # The figure keeps its earlier values until the user refreshes it.
+            manager.get_imagetool(0).slicer_area.replace_source_data(scan + 1)
+        manager._workspace_controller.saving._save_workspace_document(original)
+
+    with manager_context() as manager:
+        manager.add_imagetool(
+            itool(scan + 100, manager=False, execute=False), uid=saved_uid, show=False
+        )
+        controller = manager._workspace_controller
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                _RevisionCheckpointSource,
+                "read_data",
+                lambda _self: pytest.fail("Import read a saved revision"),
+            )
+            assert controller.loading._load_workspace_file(
+                original, replace=False, associate=False, mark_dirty=True, select=False
+            )
+        (figure_uid,) = manager._figure_uids()
+        figure = manager._child_node(figure_uid)
+        assert figure.pending_workspace_tool_payload is not None
+        imported_uid = manager._node_for_target(1).uid
+        assert imported_uid != saved_uid
+        controller.saving._save_workspace_document(combined)
+        assert figure.pending_workspace_tool_payload is not None
+
+    original.unlink()
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            combined, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        tool = _materialized_figure_tool(manager, figure_uid)
+        (source,) = tool.source_states()
+        xr.testing.assert_identical(tool.source_data()[source.name], scan)
+        manager.get_imagetool(imported_uid).slicer_area.replace_source_data(scan + 20)
+        assert manager._figure_workflows._refresh_figure_source(figure_uid, source.name)
+        xr.testing.assert_identical(tool.source_data()[source.name], scan + 20)
+        assert source.node_uid == imported_uid
 
 
 def test_manager_generation_save_preserves_pending_figure_snapshot(
@@ -2375,8 +2396,16 @@ def test_manager_generation_save_preserves_pending_figure_snapshot(
         assert source_node.imagetool is not None
         assert figure_node.pending_workspace_tool_payload is not None
 
+        assert manager.dependency_status_for_uid(figure_uid) == "current"
         source_node.slicer_area.transpose_main_image()
+        xr.testing.assert_identical(source_node.data_for_role("displayed"), data)
+        assert manager.dependency_status_for_uid(figure_uid) == "current"
+        assert figure_node.tool_window is None
+
+        source_node.slicer_area.replace_source_data(data.T)
         assert source_node.data_for_role("displayed").dims == ("eV", "kx")
+        assert manager.dependency_status_for_uid(figure_uid) == "changed"
+        assert figure_node.tool_window is None
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         rewritten_figure = workspace_arrays._read_workspace_dataset_group_h5py(
@@ -2403,7 +2432,7 @@ def test_manager_generation_save_preserves_pending_figure_snapshot(
 
 
 @pytest.mark.parametrize("legacy_scales", [False, True])
-def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
+def test_manager_pending_figure_source_reference_keeps_source_order(
     qtbot,
     tmp_path: Path,
     manager_context: Callable[
@@ -2433,6 +2462,9 @@ def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
         assert figure_uid is not None
 
         workspace_path = tmp_path / "pending-figure-source-order.itws"
+        root.slicer_area.swap_axes(0, 1)
+        root.slicer_area.swap_axes(1, 2)
+        assert root.slicer_area.data.dims == ("hv", "y", "x")
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         payload_path = _current_workspace_payload_path(workspace_path)
         saved_ds = workspace_arrays._read_workspace_dataset_group_h5py(
@@ -2441,25 +2473,11 @@ def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
             preferred_data_name=_persistence_constants.ITOOL_DATA_NAME,
         )
         assert saved_ds is not None
-        stored = xr.Dataset(
-            {
-                _persistence_constants.ITOOL_DATA_NAME: saved_ds[
-                    _persistence_constants.ITOOL_DATA_NAME
-                ].transpose("hv", "y", "x")
-            },
-            attrs=dict(saved_ds.attrs),
-        )
-        with h5py.File(workspace_path, "r+") as h5_file:
-            del h5_file[payload_path]
-        assert workspace_arrays._write_workspace_dataset_group_h5py(
-            workspace_path, payload_path, stored
-        )
+        assert saved_ds[_persistence_constants.ITOOL_DATA_NAME].dims == data.dims
         if legacy_scales:
             with h5py.File(workspace_path, "r+") as h5_file:
                 group = h5_file[payload_path]
-                for dim_id, dim in enumerate(
-                    stored[_persistence_constants.ITOOL_DATA_NAME].dims
-                ):
+                for dim_id, dim in enumerate(data.dims):
                     group[dim].attrs["_Netcdf4Dimid"] = np.int32(dim_id)
                     group[dim].attrs["_Netcdf4Coordinates"] = np.array(
                         [dim_id], dtype=np.int32
@@ -2487,7 +2505,7 @@ def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
         source = loaded_figure.source_data()[loaded_figure.tool_status.primary_source]
         assert source.dims == data.dims
         assert source.chunks is None
-        assert workspace_arrays.dataarray_is_numpy_backed(source)
+        assert_numpy_backed(source)
         np.testing.assert_array_equal(source.values, data.values)
         assert source_node.pending_workspace_memory_payload is not None
 
@@ -2616,7 +2634,7 @@ def test_manager_workspace_restores_figures_ui(
             manager.remove_all_tools()
             assert not manager.left_tabs.tabBar().isVisible()
 
-            restored = manager._from_datatree(
+            restored = manager._workspace_controller.loading._from_datatree(
                 workspace, replace=True, mark_dirty=False, select=False
             )
             assert restored is True
@@ -2627,36 +2645,31 @@ def test_manager_workspace_restores_figures_ui(
             workspace.close()
 
 
-def test_manager_workspace_close_serializes_all_figures(
-    qtbot,
-    manager_context: Callable[
-        ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
-    ],
-) -> None:
+def test_manager_workspace_reopens_all_figures(manager_context, tmp_path) -> None:
+    path = tmp_path / "figures.itws"
+    expected: dict[str, xr.DataArray] = {}
     with manager_context() as manager:
-        itool(
-            xr.DataArray(
-                np.arange(4.0),
-                dims=("x",),
-                coords={"x": np.arange(4.0)},
-                name="line",
-            ),
-            manager=True,
-        )
-        qtbot.wait_until(lambda: manager.ntools == 1, timeout=5000)
-
-        figure_uids: list[str] = []
-        for _ in range(2):
-            uid = manager.create_figure_from_targets((0,), show=False)
+        for index in range(2):
+            line = xr.DataArray(
+                np.arange(4.0) + 10 * index, coords={"x": np.arange(4.0)}, name="line"
+            )
+            manager.add_imagetool(itool(line, manager=False, execute=False), show=False)
+            uid = manager.create_figure_from_targets((index,), show=False)
             assert uid is not None
-            figure_uids.append(uid)
+            # The Manager marks a 1D source when it prepares it for display.
+            expected[uid] = manager._node_for_target(index).current_source_data().copy()
+            xr.testing.assert_equal(expected[uid], line)
 
-        workspace = manager._workspace_controller.saving._to_datatree(close=True)
-        try:
-            assert "figures" in workspace
-            figures = typing.cast("xr.DataTree", workspace["figures"])
-            assert all(uid in figures for uid in figure_uids)
-            assert manager.ntools == 0
-            assert manager._tool_graph.figure_uids == []
-        finally:
-            workspace.close()
+        manager._workspace_controller.saving._save_workspace_document(path)
+        assert manager.ntools == 2
+        assert manager._figure_uids() == list(expected)
+
+    with manager_context() as manager:
+        assert manager._workspace_controller.loading._load_workspace_file(
+            path, replace=True, associate=True, mark_dirty=False, select=False
+        )
+        assert manager._figure_uids() == list(expected)
+        for uid, data in expected.items():
+            figure = _materialized_figure_tool(manager, uid)
+            (source,) = figure.source_states()
+            xr.testing.assert_identical(figure.source_data()[source.name], data)

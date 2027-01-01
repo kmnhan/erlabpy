@@ -87,7 +87,7 @@ to expose the sample work function and two optional controls in new windows:
 - {guilabel}`Show sample escape limit` draws the maximum in-plane momentum allowed by
   the sample kinetic energy.
 - {guilabel}`Parallel-plate correction` changes the angle-to-momentum conversion to
-  include the effective bias due to the the sample–analyzer work function difference.
+  include the effective bias due to the sample–analyzer work function difference.
 
 (angle-calculator-parallel-plate)=
 

@@ -1,0 +1,2369 @@
+"""Connect managed operation submissions to data revisions and ImageTool windows."""
+
+from __future__ import annotations
+
+import copy
+import functools
+import logging
+import pathlib
+import typing
+import weakref
+from concurrent.futures import CancelledError
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+
+import xarray as xr
+from qtpy import QtCore
+
+import erlab
+from erlab._provenance import (
+    Application,
+    CapturedCalculation,
+    CapturedInput,
+    EvaluatedEntry,
+    FileSource,
+    Follow,
+    HistoryChange,
+    Pin,
+    ProvenanceGraph,
+)
+from erlab._provenance._checkpoint import protected_data
+from erlab._provenance._duplicate import EntryBranch
+from erlab._provenance._files import (
+    SessionFile,
+    _file_loader,
+    _read_file,
+    image_file_options,
+)
+from erlab._provenance._graph import (
+    BatchCalculationError,
+    CapturedCheckpoint,
+    Installation,
+    PreparedEdit,
+    SourceLayout,
+    notify_after_commit,
+    recorded_group,
+)
+from erlab._provenance._model import FileLoadSource, ToolProvenanceSpec, failure_message
+from erlab._provenance._operations import (
+    ChunkOperation,
+    ComputeOperation,
+    ExtensionRoutineOperation,
+    PythonOperation,
+    RenameOperation,
+)
+from erlab._provenance._records import DisplayFilter
+from erlab._provenance._revisions import (
+    _InputLabel,
+    _InputLabels,
+    _ProvenanceRevisionStore,
+)
+from erlab._provenance._trust import (
+    calculation_code_trust_entries,
+    code_owner_id,
+    program_location,
+    provenance_code_trust_entries,
+    selection_code_trust_entries,
+)
+from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._source_labels import window_source_label
+from erlab.interactive.imagetool.manager._widgets import (
+    _TrustedProvenanceReplayCancelled,
+)
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from contextlib import AbstractContextManager
+
+    from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance import DataRevision
+    from erlab._provenance._document import (
+        GraphDocument,
+        RecordedHistory,
+        SelectedSteps,
+    )
+    from erlab._provenance._files import _PreparedInputData
+    from erlab._provenance._graph import (
+        EvaluatedCalculation,
+        FilterPreview,
+        ToolRequest,
+    )
+    from erlab._provenance._model import (
+        ScriptInput,
+        ScriptInputDataRole,
+        ToolProvenanceOperation,
+    )
+    from erlab._provenance._records import ToolInput, WatchedInput
+    from erlab.interactive._code_trust._api import _DocumentTrust
+    from erlab.interactive.imagetool import ImageTool
+    from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
+    from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
+    from erlab.interactive.imagetool.manager._wrapper import _ManagedWindowNode
+
+
+@dataclass(frozen=True)
+class OperationTarget:
+    """Inputs and destination for one result in a Manager command."""
+
+    operations: Sequence[ToolProvenanceOperation]
+    inputs: Mapping[str, Follow | Pin]
+    destination: str | None
+    window_options: Mapping[str, typing.Any] | None = None
+    input_names: Mapping[str, str] | None = None
+    reviewed_entries: tuple[CodeTrustEntry, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Placement:
+    parent: str | None
+    window_options: Mapping[str, typing.Any] | None
+    output_name: str | None
+    batch_label: str | None = None
+    input_names: Mapping[str, str] | None = None
+    editor: _ManagedWindowNode | None = None
+    reviewed_entries: tuple[CodeTrustEntry, ...] = ()
+
+
+@dataclass
+class _InputReview:
+    """Keep code with its current owner until the first graph use commits."""
+
+    manager: ImageToolManager
+    stack: ExitStack = field(default_factory=ExitStack)
+    owners: dict[str, str] = field(default_factory=dict)
+    required: bool = False
+    decision: _DocumentTrust | None = None
+    previous: _DocumentTrust | None = None
+
+    def reviewed(self, trust: _DocumentTrust) -> None:
+        self.previous = self.manager._workspace_state.code_trust
+        self.decision = trust
+
+    def locate(self, entry: CodeTrustEntry) -> CodeTrustEntry:
+        from erlab.interactive.imagetool.manager._workspace._trust import node_location
+
+        # Replay and its final check still need the original window's grant.
+        match entry.location.split("/", 3):
+            case ["revisions", key, "provenance", suffix] if key in self.owners:
+                path = node_location(self.owners[key])
+                return replace(entry, location=f"{path}/provenance/{suffix}")
+        return entry
+
+
+@contextmanager
+def batch_target(label: str | None) -> Iterator[None]:
+    """Identify the selected window even if its new result has no row yet."""
+    try:
+        yield
+    except Exception as exc:
+        if label is None:
+            raise
+        raise ValueError(f"Target: {label}\n{exc}") from exc
+
+
+class _ManagedOperations(QtCore.QObject):
+    _completed = QtCore.Signal(object)
+
+    def __init__(
+        self,
+        manager: ImageToolManager,
+        revisions: _ProvenanceRevisionStore | None = None,
+        *,
+        link_id: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._completed.connect(
+            self._finish_work, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self.manager = manager
+        self._pool = QtCore.QThreadPool(self)
+        self._pool.setStackSize(erlab.interactive.utils._python_thread_stack_size())
+        self.revisions = (
+            revisions if revisions is not None else _ProvenanceRevisionStore()
+        )
+        self._deferred_updates: list[Callable[[], None]] = []
+        self.graph = ProvenanceGraph(
+            link_id=link_id,
+            read_file=_read_file,
+            install=self._install,
+            checkpoints=self.revisions,
+            schedule_update=self._schedule_update,
+            schedule_tool=self._schedule_tool,
+            update_failed=self._update_failed,
+            authorize=self._authorize,
+            routine_source=lambda name, digest, routine_id: (
+                self.manager._extensions.execution.routine_source(
+                    name, digest, routine_id
+                )
+            ),
+            resources=self,
+            refresh_declared=self._refresh_declared,
+            snapshot_token=self._snapshot_token,
+            source_state_changed=self._source_state_changed,
+        )
+        self._input_review: _InputReview | None = None
+        self._placements: dict[str, _Placement] = {}
+        self._installing: frozenset[str] = frozenset()
+
+    def _reviewed_entries(
+        self,
+        requested: tuple[CodeTrustEntry, ...] = (),
+        *,
+        published: set[str] | None = None,
+    ) -> tuple[CodeTrustEntry, ...]:
+        reviewed: list[CodeTrustEntry] = []
+        for uid, placement in self._placements.items():
+            if published is not None and uid not in published:
+                continue
+            # The standalone editor owns its code until publication. Check it
+            # before execution and again when transferring the selection.
+            entries = requested or placement.reviewed_entries
+            if placement.editor is not None and entries:
+                tool = placement.editor.tool_window
+                if (
+                    tool is None
+                    or tool._issue_code_execution_capability(entries) is None
+                ):
+                    raise CancelledError("The tool requires approval")
+            reviewed.extend(placement.reviewed_entries)
+        return tuple(reviewed)
+
+    def _authorize(self, entries: tuple[CodeTrustEntry, ...]) -> object | None:
+        if (review := self._input_review) is not None and review.owners:
+            entries = tuple(review.locate(entry) for entry in entries)
+        return self.manager._workspace_controller.issue_code_execution_capability(
+            entries,
+            focus_on_block=True,
+            reviewed_entries=self._reviewed_entries(entries),
+        )
+
+    def _source_state_changed(self, uid: str) -> None:
+        """Show the graph's decision after the whole publication is visible."""
+
+        def notify() -> None:
+            if (
+                self.manager._operations is self
+                and not self.manager._workspace_state.loading_depth
+                and (node := self.manager._tool_graph.nodes.get(uid)) is not None
+            ):
+                node.refresh_source_status()
+
+        self.graph.dispatch(notify)
+
+    def _refresh_declared(self, uid: str) -> None:
+        """Supply a deferred editor or checkpoint when the graph schedules Auto."""
+        self.update(uid, automatic=True)
+
+    def _schedule_update(self, callback: Callable[[], None]) -> None:
+        def run() -> None:
+            if self.manager._operations is self:
+                callback()
+            else:
+                self._deferred_updates.append(callback)
+
+        # The graph already coalesces pending entries. Wait for an ongoing
+        # gesture to end before evaluating them, including edits in a spin box.
+        self.manager._queue_idle_work(("graph-update", id(self), id(callback)), run)
+
+    @contextmanager
+    def replace_workspace(
+        self, revisions: _ProvenanceRevisionStore, *, link_id: str | None
+    ) -> Iterator[None]:
+        """Activate a separate graph and checkpoint store for the incoming document."""
+        incoming = _ManagedOperations(self.manager, revisions, link_id=link_id)
+        self.manager._operations = incoming
+        try:
+            yield
+        except BaseException:
+            self.manager._operations = self
+            # Rollback can rebuild visible editors while the rejected workspace
+            # is still active. Only the retained graph owns their calculations.
+            with self.manager._workspace_load_context():
+                for node in self.manager._tool_graph.nodes.values():
+                    if node.tool_window is not None and self.graph.has_calculation(
+                        node.uid
+                    ):
+                        self._bind_graph_entry(node)
+                    node._sync_input_readers()
+            incoming.discard_workspace()
+            for callback in self._deferred_updates:
+                self._schedule_update(callback)
+            self._deferred_updates.clear()
+            raise
+        else:
+            self.discard_workspace()
+
+    def discard_workspace(self) -> None:
+        # Releasing rows also releases their graph-owned checkpoint projections.
+        self._deferred_updates.clear()
+        self.graph.clear_entries()
+        self.revisions.discard_unreachable(())
+
+    def importing_entries(
+        self, document: GraphDocument, reserved_uids: Mapping[str, str]
+    ) -> AbstractContextManager[None]:
+        """Let the incoming graph bind its own windows after ID remapping."""
+        return self.installing_entries(
+            uid for old, uid in reserved_uids.items() if old in document.entries
+        )
+
+    @contextmanager
+    def installing_entries(self, uids: Iterable[str]) -> Iterator[None]:
+        """Keep each editor on its original inputs until the graph binds the result."""
+        previous = self._installing
+        with self.manager._workspace_controller.defer_saves():
+            self._installing = previous.union(uids)
+            try:
+                yield
+            finally:
+                self._installing = previous
+
+    def restore_document(
+        self,
+        document: GraphDocument,
+        nodes: Mapping[str, _ManagedWindowNode],
+        entry_ids: Mapping[str, str],
+        revision_ids: Mapping[str, str],
+        *,
+        checkpoint_ids: Iterable[str],
+        independent: bool = False,
+        reports: Mapping[str, xr.Dataset | Callable[[], xr.Dataset]] | None = None,
+    ) -> None:
+        open_entries = {old: node.uid for old, node in nodes.items()}
+        for call in document.file_calls():
+            _file_loader(call)
+        document.restore(
+            self.graph,
+            open_entries=open_entries,
+            entry_ids=entry_ids,
+            revision_ids=revision_ids,
+            independent=independent,
+            checkpoint_ids=frozenset(
+                revision_ids.get(key, key) for key in checkpoint_ids
+            ),
+            checkpoint=self.revisions._captured_data,
+            reports=reports,
+            readers={
+                node: node.input_revision_ids()
+                for old, node in nodes.items()
+                if old not in document.entries
+                or not document.entries[old].tracked_inputs
+            },
+        )
+        self._register_revisions(
+            revision_ids.get(key, key) for key in document.revisions
+        )
+        for old in document.entries.keys() & nodes.keys():
+            self._bind_graph_entry(nodes[old])
+
+    def _register_revisions(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            if self.graph.has_revision(key) and key in self.revisions:
+                self._retain_host_revision(key, self.revisions.owner(key))
+
+    def _bind_graph_entry(self, node: _ManagedWindowNode) -> None:
+        uid = node.uid
+        if node.is_imagetool:
+            node.bind_graph_source(self.graph.source_revision(uid))
+            node.bind_displayed_revision(self.graph.current_revision(uid))
+        elif (tool := node.tool_window) is not None:
+            tool._use_graph_inputs(restored=True)
+            if tool.isVisible():
+                tool._flush_restore_work(run_on_show_only=True)
+
+    def _snapshot_token(self, uid: str, role: ScriptInputDataRole) -> str | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return None if node is None else node.snapshot_token_for_role(role)
+
+    def prepare_image_inputs(
+        self, uid: str, tool: ImageTool, supplied: ToolProvenanceSpec | None
+    ) -> bool:
+        """Check a new image and report whether its code came from outside."""
+        spec = tool.provenance_spec if supplied is None else supplied
+        if spec is None:
+            return False
+        self.check_inputs(uid, spec.replay_inputs)
+        if supplied is not None:
+            return False
+        self.manager._workspace_controller.adopt_external_code(
+            provenance_code_trust_entries(
+                spec, location_prefix="imported-imagetool/provenance"
+            )
+        )
+        return True
+
+    def check_inputs(self, uid: str, inputs: Sequence[ScriptInput]) -> None:
+        """Reject a cycle before modifying a window or its approved code."""
+        if (
+            not inputs
+            or self.manager._workspace_state.loading_depth
+            or self.installing(uid)
+        ):
+            return
+        self.graph.check_program_inputs(uid, inputs)
+
+    def register_inputs(
+        self, node: _ManagedWindowNode, *, restoring: bool = False
+    ) -> None:
+        """Declare a window's bindings without loading its arrays or executing code."""
+        if self.manager._tool_graph.nodes.get(node.uid) is not node:
+            return  # Registration follows construction.
+        if not restoring and (
+            self.manager._workspace_state.loading_depth or self.installing(node.uid)
+        ):
+            return
+        self.graph.declare_program(node.uid, auto=node.source_auto_update)
+
+    def observe_source(
+        self, node: _ManagedWindowNode, *, capture_delayed: bool = False
+    ) -> None:
+        """Adopt a file, detached calculation or accepted filter once."""
+        if (
+            self.manager._workspace_state.loading_depth
+            or node.uid in self._installing
+            or node.uid in self.graph
+        ):
+            return  # The incoming workspace supplies its own records.
+        if node.imagetool is not None:
+            area = node.slicer_area
+            origin = area._file_input
+            spec = node.imagetool._provenance_spec
+            if (
+                (origin is not None and origin.call is not None)
+                or (capture_delayed and self.graph.watch(node.uid) is not None)
+                or (spec is not None and spec._recording is not None)
+                or (capture_delayed and area._uncaptured_layout())
+                # Attaching a window must not trigger an acquisition. The first
+                # reader captures the source and filter from a single frame.
+                or (
+                    area._recorded_filter is not None
+                    and (capture_delayed or not area._has_delayed_acquisition)
+                )
+            ):
+                self.observe(node)
+
+    def promote(self, previous: _ManagedWindowNode, node: _ManagedWindowNode) -> None:
+        """Move the view and retain its accepted graph revisions."""
+        if node.uid in self.graph:
+            self._bind_graph_entry(node)
+        else:
+            node.copy_revision_bindings(previous)
+        self.graph.promote(node.uid)
+        # Only the old window may still own the last read of a stale input.
+        self.graph.retain_inputs(previous, ())
+
+    def duplicate_branch(self, entry_ids: Mapping[str, str]) -> None:
+        """Keep the exact calculation while rebinding inputs inside the copy."""
+        nodes = self.manager._tool_graph.nodes
+        branch = EntryBranch(
+            self.graph,
+            entry_ids,
+            readers={nodes[old]: nodes[new] for old, new in entry_ids.items()},
+        )
+        revision_ids = self.manager._lineage_controller._rebase_node_dependency_refs(
+            entry_ids.values(),
+            entry_ids,
+            fork_revisions=self.revisions.fork_sources(branch.rebound_revisions),
+        )
+        branch.attach(revision_ids)
+        self._register_revisions(revision_ids.values())
+        for entry in branch.entries:
+            self._bind_graph_entry(nodes[entry_ids[entry.entry_id]])
+
+    def attach_tool(
+        self,
+        node: _ManagedWindowNode,
+        operands: tuple[ToolInput, ...] | None = None,
+    ) -> None:
+        """Use graph operands for native tools and import released bindings once."""
+        tool = node.tool_window
+        if tool is None or not tool._uses_graph() or node.uid in self._installing:
+            return
+        restored = node.uid in self.graph
+        if not restored:
+            auto = tool.source_auto_update
+            recalculate = tool._can_recalculate()
+            with ExitStack() as rollback:
+                if operands is None:
+                    operands = self.prepare_tool_inputs(node.uid, tool, None, rollback)
+                initial = tool._initial_calculation()
+                captured = {
+                    item.revision_id: self.revisions._captured_data(item.revision_id)
+                    for item in operands
+                    if not self.graph.has_revision(item.revision_id)
+                }
+                if tool._calculation_node is None:
+                    self._placements[node.uid] = _Placement(
+                        node.parent_uid,
+                        None,
+                        None,
+                        editor=node,
+                        reviewed_entries=tuple(
+                            entry
+                            for item in operands
+                            for entry in selection_code_trust_entries(item)
+                        ),
+                    )
+                try:
+                    steps, source = (
+                        (initial, None) if isinstance(initial, tuple) else ((), initial)
+                    )
+                    state = tool.source_state if tool._managed_node is None else "fresh"
+                    self.graph.register_tool(
+                        node.uid,
+                        operands,
+                        captured,
+                        *steps,
+                        source=source,
+                        recalculate=recalculate,
+                        auto=auto,
+                        request=state if state != "fresh" else None,
+                    )
+                finally:
+                    self._placements.pop(node.uid, None)
+                for key in captured:
+                    if self.revisions.is_graph_owned(key):
+                        self._retain_host_revision(key, node.uid)
+                rollback.pop_all()
+        if restored:
+            tool._use_graph_inputs(restored=True)
+        if self.graph.pending_request(node.uid) is not None:
+            tool._show_graph_progress(True)
+
+    @contextmanager
+    def displayed_operand(
+        self, node: _ManagedWindowNode, token: str
+    ) -> Iterator[xr.DataArray]:
+        """Use one frame for the editor constructor and its graph inputs."""
+        if (
+            self.manager._tool_graph.nodes.get(node.uid) is not node
+            or node.snapshot_token != token
+        ):
+            raise ValueError("The scan changed while opening the tool. Try again.")
+        with self.prepare_inputs() as rollback:
+            self.observe(node, rollback)
+            yield protected_data(
+                self.graph.checkpoint_snapshot(self.graph.current_revision(node.uid))
+            )
+            rollback.pop_all()
+
+    def prepare_tool_inputs(
+        self,
+        uid: str,
+        tool: erlab.interactive.utils.ToolWindow,
+        input_nodes: Mapping[str, _ManagedWindowNode] | None,
+        rollback: ExitStack,
+    ) -> tuple[ToolInput, ...]:
+        """Declare the operands. The graph will resolve them during admission."""
+
+        def observe(parent_uid: str) -> str | None:
+            parent = self.manager._tool_graph.nodes.get(parent_uid)
+            if parent is None:
+                return None
+            if parent_uid not in self.graph:
+                self.observe(parent, rollback)
+            return self.manager._lineage_controller._input_label_for_node(parent)
+
+        return self.graph.bind_tool_inputs(
+            uid,
+            tool._calculation_inputs(),
+            tool.script_inputs,
+            primary=tool.primary_input,
+            outputs={
+                view: tool._graph_output_inputs(view)
+                for view in tool._image_output_definitions()
+            },
+            targets=None
+            if input_nodes is None
+            else {name: node.uid for name, node in input_nodes.items()},
+            observe=observe,
+            rollback=rollback,
+        )
+
+    def preview_snapshot(
+        self, node: _ManagedWindowNode
+    ) -> tuple[xr.DataArray, ToolProvenanceSpec | None]:
+        """Detach the accepted preview and its inputs for use outside the graph."""
+        if node.uid not in self.graph or self.graph.entry(node.uid).preview_unavailable:
+            raise ValueError("This tool has no accepted result to capture.")
+        key = self.graph.current_revision(node.uid)
+        record = self.revisions.get(key)
+        if record is None:
+            raise ValueError("The accepted result is no longer available.")
+        if (history := self.portable_history(node)) is not None:
+            return self.graph.data(key), history.as_spec()
+        spec = record.provenance_spec
+        return self.revisions.resolve_data(key), (
+            None if spec is None else self.revisions.portable_spec(spec)
+        )
+
+    def open_recorded(self, source: str | ScriptInput) -> str | None:
+        """Open a separate window on an accepted native calculation."""
+        uid = self.manager._next_node_uid()
+        name = (
+            self.revisions.output_name(source)
+            if isinstance(source, str)
+            else source.name
+        )
+        self._placements[uid] = _Placement(None, {}, name)
+        try:
+            return uid if self.graph.open_recorded(uid, source) else None
+        finally:
+            self._placements.pop(uid)
+
+    def portable_history(self, node: _ManagedWindowNode) -> RecordedHistory | None:
+        """Detach the source. The window saves its display filter separately."""
+        if self.current_history(node) is None:
+            return None
+        return self.revisions.portable_recording(self.graph.source_revision(node.uid))
+
+    def _checkpoint_source(
+        self,
+        node: _ManagedWindowNode,
+        displayed_data: xr.DataArray | None = None,
+        rollback: ExitStack | None = None,
+    ) -> tuple[str, ToolProvenanceOperation | None]:
+        view = node.recorded_display_filter
+        source = node.revision_id_for_role(
+            "displayed" if view is None else "source",
+            owner="graph",
+            displayed_data=displayed_data,
+            rollback=rollback,
+        )
+        return source, view
+
+    def _bind_observed(
+        self, node: _ManagedWindowNode, rollback: ExitStack | None = None
+    ) -> None:
+        uid = node.uid
+        source = self.graph.source_revision(uid)
+        if node.imagetool is not None:
+            node.bind_graph_source(source)
+        self._retain_host_revision(source, uid)
+        key = self.graph.current_revision(uid)
+        if key != source:
+            values = self.graph.checkpoint_snapshot(key)
+            if rollback is not None and key not in self.revisions:
+                rollback.callback(self.revisions.discard_unpublished, key)
+            self.revisions.adopt_result(key, values, None, uid)
+            self._retain_host_revision(key, uid)
+            node.bind_displayed_revision(key)
+            if node.imagetool is not None:
+                node.slicer_area._adopt_source_checkpoint(
+                    self.revisions._captured_data(source), displayed=values
+                )
+
+    @staticmethod
+    def validate_image(data: xr.DataArray) -> None:
+        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(data)
+
+    def capture_source(self, uid: str, undo: ExitStack) -> str:
+        """Retain an external window's first saved source for Revert."""
+        node = self.manager._node_for_target(uid)
+        undo.callback(node.restore_revision_bindings, node.snapshot_revision_bindings())
+        return node.revision_id_for_role("source", rollback=undo)
+
+    def input_ndim(self, uid: str) -> int | None:
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+        node = self.manager._node_for_target(uid)
+        return node.source_input_ndim if isinstance(node, _ImageToolWrapper) else None
+
+    def observe(
+        self,
+        node: _ManagedWindowNode,
+        rollback: ExitStack | None = None,
+        *,
+        file_data: xr.DataArray | None = None,
+    ) -> None:
+        """Capture an external input only on its first read."""
+        uid = node.uid
+        if uid in self._installing or uid in self.graph:
+            return
+        if (tool := node.tool_window) is not None and tool._uses_graph():
+            # Only attachment and accepted runs can supply an editor revision.
+            return
+
+        token = node.snapshot_token
+        previous = node.snapshot_revision_bindings()
+        undo_read = self.graph.prepare_observation_rollback(uid)
+        observation = ExitStack()
+        observation.callback(self.graph.restore_inputs_on_failure(node))
+
+        def restore() -> None:
+            if node.snapshot_token == token and undo_read():
+                node.restore_revision_bindings(previous)
+                # Each observation owns its own rollback. Earlier inputs
+                # can still belong to a command that already committed.
+                observation.close()
+
+        review = self._input_review
+        workspace = self.manager._workspace_controller
+        recorded = node.persistence_provenance_spec is not None
+        with ExitStack() as pending:
+            (pending if rollback is None else rollback).callback(restore)
+            # A console read accepts the input itself. A command accepts
+            # its inputs only together with the proposed result.
+            if recorded and review is not None and not review.required:
+                review.required = review.stack.enter_context(
+                    workspace.local_provenance_change(publish_trust=review.reviewed)
+                )
+            with (
+                workspace.local_provenance_change()
+                if recorded and review is None
+                else nullcontext()
+            ):
+                self._adopt_observed(node, None, observation, file_data=file_data)
+            if review is not None and review.required and uid in self.graph:
+                key = self.graph.source_revision(uid)
+                if not self.graph.has_producer(key):
+                    review.owners[key] = uid
+            pending.pop_all()
+
+    def _adopt_observed(
+        self,
+        node: _ManagedWindowNode,
+        displayed_data: xr.DataArray | None,
+        observation: ExitStack | None,
+        *,
+        file_data: xr.DataArray | None = None,
+    ) -> None:
+        uid = node.uid
+        source_key, display = self._checkpoint_source(node, displayed_data, observation)
+        area = node.slicer_area if node.imagetool is not None else None
+        extra = self.graph.admit_source(
+            uid,
+            source_key,
+            image=node.is_imagetool,
+            image_cast=None if area is None else area._source_image_cast,
+            spec=node.provenance_spec,
+            original=None if area is None else area._source_input_layout,
+            layout_changed=area is not None and bool(area._uncaptured_layout()),
+            file=None if area is None else area._file_input,
+            preparation=() if area is None else area._load_preparation_operations,
+            file_data=file_data,
+            display=display,
+            rollback=observation,
+        )
+        self._register_revisions(extra)
+        self._bind_observed(node, observation)
+
+    def _schedule_tool(
+        self, request: ToolRequest, calculate: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Run graph work away from the GUI and return a progress cleanup callback."""
+        node = self.manager._node_for_target(request.entry_id)
+        signal = self._completed
+
+        def progress(active: bool) -> None:
+            # A saved editor may first open while the calculation is running.
+            tool = node.tool_window
+            if tool is not None and erlab.interactive.utils.qt_is_valid(tool):
+                tool._show_graph_progress(active)
+
+        def run() -> None:
+            calculate()
+            signal.emit(request)
+
+        progress(True)
+        try:
+            self._pool.start(run)
+        except Exception:
+            progress(False)
+            raise
+        return functools.partial(progress, False)
+
+    @QtCore.Slot(object)
+    def _finish_work(self, request: ToolRequest) -> None:
+        if (
+            self.manager._operations is not self
+            or not erlab.interactive.utils.qt_is_valid(self.manager)
+        ):
+            self.graph.abort_tool(request, resume_pending=False)
+            return
+        self.graph.finish_worker(request)
+
+    def _update_failed(self, exc: Exception) -> None:
+        if not isinstance(exc, _TrustedProvenanceReplayCancelled):
+            erlab.interactive.utils.MessageDialog.critical(
+                self.manager,
+                "Could not update the ImageTool",
+                failure_message(exc),
+            )
+
+    def initial_file(self, uid: str) -> SessionFile | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        if node is None or node.imagetool is None:
+            return None
+        area = node.slicer_area
+        return SessionFile.capture(area._file_path, area._load_func)
+
+    def initial_filter(self, uid: str) -> DisplayFilter | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return None if node is None else node.recorded_display_filter
+
+    def initial_program(
+        self, uid: str, *, displayed: bool = False
+    ) -> ToolProvenanceSpec | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        if node is None:
+            return None
+        return (
+            node.displayed_provenance_spec
+            if displayed
+            else node.persistence_provenance_spec
+        )
+
+    def extension_problem(
+        self,
+        script: str,
+        digest: str,
+        kind: typing.Literal["routine", "loader"],
+        name: str,
+    ) -> str | None:
+        status = self.manager._extensions.capability_status(script, digest, kind, name)
+        if status == "ready":
+            return None
+        return (
+            f"Extension {script!r} is unavailable ({status}). "
+            "Open Workspace Requirements for details."
+        )
+
+    def file_problem(self, spec: ToolProvenanceSpec, label: str) -> str | None:
+        return self.manager._lineage_controller._file_load_source_unavailable_reason(
+            spec, label
+        )
+
+    def editor_inputs(self, uid: str) -> tuple[ScriptInput, ...] | None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return None if node is None or node.is_imagetool else node.dependency_inputs
+
+    def replay_seed(self, uid: str) -> xr.DataArray | None:
+        return self.manager._node_for_target(uid).replay_source_data
+
+    def initial_data(self, uid: str, role: ScriptInputDataRole) -> xr.DataArray:
+        return self.manager._node_for_target(uid)._window_data(role)
+
+    def reader_revision(self, uid: str, role: ScriptInputDataRole) -> str:
+        return self.manager._node_for_target(uid).revision_id_for_role(
+            role, owner="reader"
+        )
+
+    def editor_busy(self, uid: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        tool = None if node is None else node.tool_window
+        return tool is not None and tool._source_refresh_deferred
+
+    def holds_checkpoint(self, uid: str, key: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return (
+            node is not None
+            and not self.manager._workspace_state.loading_depth
+            and node.current_revision_id == key
+        )
+
+    def observe_input(self, uid: str, undo: ExitStack) -> None:
+        self.observe(self.manager._node_for_target(uid), undo)
+
+    def output_operations(
+        self, uid: str, output: str
+    ) -> tuple[ToolProvenanceOperation, ...] | None:
+        """Open a pending editor and read the editor's declared output settings."""
+        parent = self.manager._node_for_target(uid)
+        if (
+            not parent.materialize_pending_workspace_payload()
+            or parent.tool_window is None
+        ):
+            raise ValueError("Open the source tool before refreshing its output.")
+        tool = parent.tool_window
+        if not tool._uses_graph():
+            return None
+        return tool._graph_output_operations(output) or (
+            tool._graph_output_step(output),
+        )
+
+    def read_output(
+        self, uid: str
+    ) -> tuple[xr.DataArray, ToolProvenanceSpec | None] | None:
+        return self.manager._node_for_target(uid)._resolved_output_payload()
+
+    def replay_loader(
+        self, source: FileLoadSource
+    ) -> xr.DataArray | xr.Dataset | xr.DataTree:
+        return self.manager._extensions.replay_loader(source)
+
+    @contextmanager
+    def replay_sources(
+        self,
+    ) -> Iterator[tuple[Callable[[], None], Callable[[ExitStack], None]]]:
+        """Keep the extension capture off the stack while a worker is running."""
+        execution = self.manager._extensions.execution
+        with execution.capture_replay_sources() as capture:
+
+            def publish(stack: ExitStack) -> None:
+                stack.enter_context(execution.capture_replay_sources(capture)).publish()
+
+            yield capture.require_current_for_publication, publish
+
+    def locate_program(
+        self,
+        owner: str,
+        spec: ToolProvenanceSpec,
+        entries: tuple[CodeTrustEntry, ...],
+        skip: Callable[[ScriptInput], bool],
+        *,
+        window: bool = False,
+    ) -> tuple[CodeTrustEntry, ...]:
+        from erlab.interactive.imagetool.manager._workspace._trust import (
+            locate_replay_code_entries,
+            provenance_location,
+        )
+
+        if window and owner not in self.manager._tool_graph.nodes:
+            raise CancelledError
+        return locate_replay_code_entries(
+            self.revisions,
+            spec,
+            entries,
+            location_prefix=provenance_location(self.manager, owner)
+            if window
+            else program_location(owner),
+            skip_producer=skip,
+        )
+
+    def submit_callback_output(
+        self,
+        node: _ManagedWindowNode,
+        parent: str,
+        output: str,
+        data: xr.DataArray,
+        spec: ToolProvenanceSpec | None,
+    ) -> None:
+        """Supply the extension's payload to its declared output."""
+        with self.prepare_inputs() as rollback:
+            self.observe(node, rollback)
+            self.graph.publish_callback(node.uid, parent, output, data, spec)
+            rollback.pop_all()
+
+    def _stage_revision(
+        self,
+        node: _ManagedWindowNode,
+        undo: ExitStack,
+        calculation: EvaluatedCalculation | None = None,
+    ) -> None:
+        """Change the revision without replacing the ImageTool pixels."""
+        snapshot = node.snapshot_token
+        raw = node.snapshot_token_for_role("source")
+        bindings = node.snapshot_revision_bindings()
+
+        def restore() -> None:
+            node._snapshot_token = snapshot
+            node._source_snapshot_token = raw
+            node.restore_revision_bindings(bindings)
+
+        undo.callback(restore)
+        if node.tool_window is None and calculation is not None:
+            self._stage_pending_calculation(node, calculation, undo)
+        node._stage_snapshot_token()
+
+    @staticmethod
+    def _stage_pending_calculation(node, calculation, undo: ExitStack) -> None:
+        from erlab.interactive import _saved_tools
+
+        prior = node.pending_workspace_payload_attrs
+        if prior is None:
+            raise ValueError("Missing tool window settings")
+        attrs = dict(prior)
+        cls = typing.cast(
+            "type[erlab.interactive.utils.ToolWindow]",
+            _saved_tools.resolve_saved_tool_class(attrs["tool_cls_qualname"]),
+        )
+        cls._updated_calculation_attrs(attrs, calculation)
+        undo.callback(node.update_pending_workspace_payload_attrs, prior)
+        node.update_pending_workspace_payload_attrs(attrs)
+
+    def _retain_host_revision(self, revision: str, uid: str | None) -> None:
+        """Keep the host projection until the graph and its current row release it."""
+        if not self.revisions.is_graph_owned(revision) and not self.graph.has_producer(
+            revision
+        ):
+            # An existing checkpoint can still be part of another window's
+            # history. Only the workspace knows all its independent readers.
+            return
+        self.revisions.use_graph_history(revision)
+        self.graph.on_release(
+            revision,
+            functools.partial(
+                self._release_input, self.revisions, weakref.ref(self.manager), uid
+            ),
+        )
+
+    @staticmethod
+    def _release_input(
+        store: _ProvenanceRevisionStore,
+        manager_ref: weakref.ReferenceType[ImageToolManager],
+        uid: str | None,
+        revision: str,
+    ) -> None:
+        manager = manager_ref()
+        node = (
+            None
+            if manager is None
+            or uid is None
+            or manager._provenance_revisions is not store
+            else manager._tool_graph.nodes.get(uid)
+        )
+        if node is not None and revision in node.active_revision_ids():
+            return
+        store.release_graph_result(revision)
+
+    def current_history(self, node: _ManagedWindowNode) -> str | None:
+        """Expose accepted history outside the host's tentative installation."""
+        uid = node.uid
+        if uid not in self._installing and self.graph.has_recorded_derivation(uid):
+            return self.graph.current_revision(uid)
+        return None
+
+    def history_spec(
+        self, node: _ManagedWindowNode, *, passive: bool = True
+    ) -> ToolProvenanceSpec | None:
+        """Read history without opening a hidden window or changing saved metadata."""
+        if passive:
+            return node.passive_displayed_provenance_spec
+        return node.displayed_provenance_spec
+
+    def output_name(self, uid: str, *, output_id: str | None = None) -> str:
+        """Get the recorded producer name, including when a display filter is active."""
+        key = (
+            self.graph.source_revision(uid)
+            if output_id is None
+            else dict(self.graph.entry(uid).outputs)[output_id]
+        )
+        return self.revisions.output_name(key)
+
+    def installing(self, uid: str) -> bool:
+        return uid in self._installing
+
+    @staticmethod
+    def compute_threshold() -> int:
+        return erlab.interactive.options.model.io.dask.compute_threshold
+
+    def replace_frames(
+        self,
+        incoming: Mapping[_ManagedWindowNode, _PreparedInputData],
+        *,
+        mode: typing.Literal["override", "replace", "independent"] = "override",
+        auto_compute: bool = True,
+        watch: WatchedInput | None = None,
+        commit_watch: Callable[[], None] | None = None,
+    ) -> None:
+        """Give an observed source one protected frame, including its display cast."""
+        from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+        frames: list[CapturedCheckpoint] = []
+        unobserved = {}
+
+        def commit() -> None:
+            if commit_watch is not None:
+                commit_watch()
+            for node, prepared in incoming.items():
+                if isinstance(node, _ImageToolWrapper):
+                    node.set_source_input_ndim(prepared.source_ndim)
+                    node.set_source_input_dtype(prepared.source_dtype)
+            for frame in frames:
+                self.graph.on_release(
+                    frame.revision_id, self.revisions.release_graph_result
+                )
+
+        with (
+            self.manager._workspace_controller.defer_saves(),
+            ExitStack() as pending,
+            ExitStack() as rollback,
+        ):
+            threshold = self.compute_threshold() if auto_compute else 0
+            for node, prepared in incoming.items():
+                uid = node.uid
+                if watch is not None and watch.entry_id == uid:
+                    prepared = replace(prepared, data=prepared.data.rename(watch.name))
+                if mode != "independent" and not self.graph.needs_capture(uid):
+                    # No calculation has read this scan. Preserve lazy acquisition.
+                    self.manager.get_imagetool(uid)
+                    unobserved[uid] = prepared.for_image(threshold, capture=True).data
+                    continue
+                if mode != "independent":
+                    self.observe(node, rollback)
+                frame = self.graph.capture_frame(
+                    uid,
+                    prepared,
+                    rollback,
+                    independent=mode == "independent",
+                    threshold_mb=threshold,
+                )
+                frames.append(frame)
+                if prepared.file_path is not None and (
+                    frame.file_load is None or prepared.operations
+                ):
+                    self._placements[uid] = _Placement(
+                        None,
+                        {
+                            "file_path": prepared.file_path,
+                            "load_func": prepared.load_func,
+                            "_file_backing": prepared.file_backing,
+                            "preparation_operations": prepared.operations,
+                        },
+                        "derived",
+                    )
+                    pending.callback(self._placements.pop, uid)
+            self.graph.replace_frames(
+                frames,
+                mode=mode,
+                on_commit=commit,
+                watch=watch,
+                snapshots=tuple(unobserved),
+                install_peers=self._install_snapshots(
+                    unobserved, keep_history=mode == "replace"
+                )
+                if unobserved
+                else None,
+            )
+            rollback.pop_all()
+
+    @contextmanager
+    def _install_snapshots(
+        self,
+        changes: Mapping[str, xr.DataArray | RenameOperation],
+        *,
+        keep_history: bool = False,
+    ) -> Iterator[Installation]:
+        """Stage untouched windows in the same transaction as calculated results."""
+        views: list[tuple[_ManagedWindowNode, Callable[[], None]]] = []
+
+        def publish() -> None:
+            for node, deliver in views:
+                node.release_inactive_graph_bindings()
+                notify_after_commit(deliver)
+                if isinstance(changes[node.uid], xr.DataArray):
+                    notify_after_commit(self.manager._mark_node_data_dirty, node.uid)
+
+        with ExitStack() as restore, ExitStack() as stages:
+            for uid, change in changes.items():
+                node = self.manager._node_for_target(uid)
+                if isinstance(change, RenameOperation):
+                    self._stage_revision(node, restore)
+                    views.append((node, node._stage_rename(restore, change.name)))
+                    continue
+                deliver = stages.enter_context(node._stage_data_installation(restore))
+                views.append((node, deliver))
+                with node.slicer_area.link_sync_suppressed():
+                    area = node.slicer_area
+                    layout = area._uncaptured_layout()
+                    area._install_data(
+                        self.graph.prepare_snapshot(change, layout),
+                        _accepted_image=True,
+                        source_replaced=True,
+                    )
+                    area._source_input_layout = SourceLayout(change.name)
+                    node.set_displayed_provenance(None, advance_snapshot=False)
+                    node._stage_snapshot_token()
+                    if keep_history and node.tracks_source_history:
+                        node.revision_id_for_role("source", rollback=restore)
+                    else:
+                        node._legacy_source_history_id = None
+            yield Installation(after_commit=publish)
+            stages.close()
+            restore.pop_all()
+
+    def rename(self, node: _ManagedWindowNode, operation: RenameOperation) -> None:
+        """Rename a scan without materializing its delayed acquisition."""
+        from erlab.interactive.imagetool.manager._workspace._revisions import (
+            revision_layout,
+        )
+
+        with self.prepare_inputs() as rollback:
+            uid = node.uid
+            snapshot = None
+            if not self.graph.needs_capture(uid) and (
+                node.imagetool is None or node.slicer_area._has_delayed_acquisition
+            ):
+                snapshot = self._install_snapshots({uid: operation})
+            else:
+                self.observe(node, rollback)
+            self.graph.rename(
+                uid,
+                operation,
+                read_layout=functools.partial(
+                    self.revisions.checkpoint_layout, read_layout=revision_layout
+                ),
+                install_snapshot=snapshot,
+            )
+            rollback.pop_all()
+
+    @contextmanager
+    def prepare_inputs(self) -> Iterator[ExitStack]:
+        """Keep the first observation in the same review as the proposed result."""
+        if self._input_review is not None:
+            # The constructor already captured the editor's operand.
+            with ExitStack() as rollback:
+                yield rollback
+            return
+        review = self._input_review = _InputReview(self.manager)
+        try:
+            with review.stack, ExitStack() as rollback:
+                yield rollback
+        finally:
+            self._input_review = None
+
+    def _publish_input_review(self, review: _InputReview) -> None:
+        # A listener can queue a command before prepare_inputs returns.
+        # Its inputs need a new review, even if they run the same code.
+        self._input_review = None
+        if (
+            review.decision is not None
+            and review.previous is self.manager._workspace_state.code_trust
+        ):
+            self.manager._workspace_controller._set_workspace_code_trust(
+                review.decision
+            )
+
+    def change_calculation_layout(
+        self, node: _ManagedWindowNode, operation: ChunkOperation | ComputeOperation
+    ) -> None:
+        """Change the accepted source without accepting pending inputs."""
+        with self.prepare_inputs() as rollback:
+            self.observe(node, rollback)
+            self.graph.change_history(
+                (
+                    HistoryChange(
+                        node.uid,
+                        self.graph.source_revision(node.uid),
+                        "amend",
+                        append=(operation,),
+                    ),
+                )
+            )
+            rollback.pop_all()
+
+    def filter_checkpoint(
+        self, uid: str, document: GraphDocument | None = None
+    ) -> tuple[DisplayFilter, xr.DataArray] | None:
+        """Open or duplicate the accepted display without running the filter again."""
+        if document is not None:
+            # Visible windows can open before their graph has been installed.
+            view = document.display_filter(uid)
+            if view is None:
+                return None
+            return view, self.revisions._captured_data(document.entries[uid].displayed)
+        view = self.graph.display_filter(uid)
+        if view is None:
+            return None
+        return view, self.graph.checkpoint_snapshot(self.graph.current_revision(uid))
+
+    def preview_filter(
+        self, node: _ManagedWindowNode, view: DisplayFilter
+    ) -> FilterPreview | None:
+        # A preview must not capture a live frame or change accepted history.
+        if node.uid in self._installing or node.uid not in self.graph:
+            return None
+        return self.graph.preview_filter(node.uid, view)
+
+    def submit_filters(
+        self,
+        changes: Mapping[str, ToolProvenanceOperation | None],
+        *,
+        update: bool = True,
+        emit_edited: bool = True,
+    ) -> None:
+        """Submit the selection together, also when a result listener edits it."""
+        captured = copy.deepcopy(dict(changes))
+        self.graph.dispatch(
+            lambda: self.apply_filters(captured, update=update, emit_edited=emit_edited)
+        )
+
+    def apply_filters(
+        self,
+        changes: Mapping[str, ToolProvenanceOperation | None],
+        *,
+        update: bool,
+        emit_edited: bool,
+    ) -> None:
+        """Calculate and install a selection within the current command."""
+        targets: dict[str, _ManagedWindowNode] = {}
+        displays: list[Callable[[], None]] = []
+
+        def stage(
+            uid: str, key: str, view: DisplayFilter | None, data: xr.DataArray | None
+        ) -> None:
+            node = targets[uid]
+            area = node.slicer_area
+            if data is not None:
+                rollback.callback(self.revisions.discard_unpublished, key)
+                self.revisions.adopt_result(key, data, None, uid)
+            displays.append(
+                renders.enter_context(
+                    area._stage_display_filter(view, data, update=update)
+                )
+            )
+            node.stage_displayed_revision(key, rollback)
+
+        with (
+            self.manager._workspace_controller.defer_saves(),
+            ExitStack() as renders,
+            self.prepare_inputs() as rollback,
+        ):
+            for uid, view in changes.items():
+                node = self.manager._node_for_target(uid)
+                if (
+                    view is None
+                    and self.graph.filtered_checkpoint_id(uid) is None
+                    and not node.slicer_area.has_active_filter
+                ):
+                    continue
+                self.observe(node, rollback)
+                renders.enter_context(
+                    self.graph.retain(self.graph.current_revision(uid))
+                )
+                targets[uid] = node
+            # Filters do not add executable content. Finish reviewing the
+            # observed programs before any display is accepted.
+            approval = self._input_review
+            if approval is not None:
+                approval.stack.close()
+            keys = self.graph.set_display_operations(
+                {uid: changes[uid] for uid in targets}, stage=stage
+            )
+            rollback.pop_all()
+            if approval is not None:
+                self._publish_input_review(approval)
+            for uid, key in keys.items():
+                if changes[uid] is not None:
+                    self._retain_host_revision(key, uid)
+
+        with self.manager._workspace_controller.defer_saves(), self.graph.deliver():
+            for uid in keys:
+                notify_after_commit(self.manager._mark_node_data_dirty, uid)
+            # An observer of one window must not suppress another window's signal.
+            for publish in displays:
+                notify_after_commit(publish)
+            for node in targets.values():
+                notify_after_commit(
+                    node._schedule_snapshot_token_refresh, defer_refresh=True
+                )
+                with (
+                    node._suspend_snapshot_updates(),
+                    node._suspend_descendant_propagation(),
+                ):
+                    notify_after_commit(
+                        node.slicer_area._notify_filter_change,
+                        accepted=True,
+                        edited=emit_edited,
+                    )
+
+    def changed(
+        self, node: _ManagedWindowNode, *, displayed_data: xr.DataArray | None = None
+    ) -> None:
+        uid = node.uid
+        if uid in self._installing or (
+            (tool := node.tool_window) is not None and tool._uses_graph()
+        ):
+            return
+        if uid not in self.graph:
+            node.release_inactive_graph_bindings()
+            self.observe_source(node)
+            self.graph.source_changed(uid)
+            return
+        self.graph.source_changed(
+            uid, capture=lambda: self._adopt_observed(node, displayed_data, None)
+        )
+
+    def _release_unused_inputs(self, uids: Iterable[str]) -> None:
+        for uid in uids:
+            # An open tool still owns its accepted arrays, including results
+            # with no recorded producer and no remaining output windows.
+            node = self.manager._tool_graph.nodes.get(uid)
+            if node is None or node.is_imagetool:
+                self.graph.release_unused_array(uid)
+
+    def removed(self, uid: str) -> None:
+        sources = self.graph.followed_entries(uid)
+        self.graph.remove_entry(uid)
+        self._release_unused_inputs(sources)
+
+    def submit_tool_output(
+        self,
+        parent: str,
+        output_id: str,
+        existing: str | None,
+    ) -> str:
+        """Follow the tool's accepted preview, including when the input is stale."""
+        uid = existing or self.manager._next_node_uid()
+        if existing is None:
+            tool = self.manager._node_for_target(parent).tool_window
+            if tool is None:
+                raise ValueError("Open the source tool before opening its result.")
+            keys = self.graph.tool_result_revisions(parent)
+            name = tool._graph_output_name(output_id)
+            key = keys.get(output_id, keys.get(None))
+            if not name and key is not None:
+                name = self.revisions.output_name(key)
+            self._placements[uid] = _Placement(parent, {}, name)
+        try:
+            self.graph.request_tool_output(
+                uid, parent, output_id, existing=existing is not None
+            )
+        finally:
+            if existing is None:
+                self._placements.pop(uid, None)
+        return uid
+
+    def edit_steps(
+        self,
+        changes: Sequence[HistoryChange],
+        *,
+        programs: Sequence[PreparedEdit] = (),
+        review: Callable[[], None] | None = None,
+    ) -> None:
+        """Scope approval to the exact Python entered for each edited calculation."""
+        edits = []
+        with ExitStack() as pending:
+            for change in changes:
+                if isinstance(change.operation, PythonOperation):
+                    owner = code_owner_id(change.operation)
+                    uid = change.entry_id
+                    self._placements[uid] = _Placement(
+                        None,
+                        None,
+                        None,
+                        reviewed_entries=calculation_code_trust_entries(
+                            change.operation, owner
+                        ),
+                    )
+                    pending.callback(self._placements.pop, uid)
+                    change = replace(change, code_owner=owner)
+                edits.append(change)
+
+            def bind() -> None:
+                for item in programs:
+                    self._retain_host_revision(
+                        self.graph.source_revision(item.entry_id), item.entry_id
+                    )
+
+            self.graph.change_history(
+                edits,
+                programs=programs,
+                install_peers=nullcontext(Installation(review=review, bind=bind))
+                if programs or review is not None
+                else None,
+            )
+
+    def capture_displayed(self, node: _ManagedWindowNode) -> CapturedInput:
+        """Read a displayed revision and its label together before running a command."""
+        self.observe(node)
+        return self.graph.capture(
+            node.uid,
+            presentation=(node.display_text.strip(), node.snapshot_token),
+        )
+
+    def publish_calculation(
+        self,
+        calculation: CapturedCalculation,
+        *,
+        destination: str | None = None,
+        window_options: Mapping[str, typing.Any] | None = None,
+        output_name: str = "derived",
+        input_names: Mapping[str, str] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Install an already calculated result through the usual graph transaction."""
+        uid = destination if destination is not None else self.manager._next_node_uid()
+        options = (window_options or {}) if destination is None else None
+        display = None
+        if options and (state := options.get("state")) is not None:
+            display = DisplayFilter.from_workspace(
+                state.get("filter_operation"),
+                state.get("filter_input_dims") or calculation.data.dims,
+            )
+        with self.prepare_inputs():
+            self._placements[uid] = _Placement(
+                None,
+                options,
+                output_name,
+                input_names=input_names,
+            )
+            try:
+                self.graph.publish_calculation(
+                    uid,
+                    calculation,
+                    replace_existing=destination is not None,
+                    display=display,
+                    is_cancelled=is_cancelled,
+                )
+            finally:
+                self._placements.pop(uid, None)
+
+    def paste(
+        self,
+        targets: Sequence[str],
+        selection: SelectedSteps,
+        *,
+        source_graph_id: str | None = None,
+        review: Callable[[tuple[CodeTrustEntry, ...]], None] | None = None,
+    ) -> dict[str, Exception]:
+        def bind_code(uid: str, entries: tuple[CodeTrustEntry, ...]) -> None:
+            if review is None:
+                raise CancelledError("Pasted code needs approval.")
+            review(entries)
+            self._placements[uid] = replace(placement, reviewed_entries=entries)
+
+        placement = _Placement(
+            None,
+            {},
+            selection.output_name,
+            input_names=selection.input_names,
+        )
+        try:
+            with self.prepare_inputs() as undo:
+                self._placements.update(dict.fromkeys(targets, placement))
+                return self.graph.paste(
+                    targets,
+                    selection,
+                    source_graph_id=source_graph_id,
+                    undo=undo,
+                    bind_code=bind_code,
+                )
+        finally:
+            for uid in targets:
+                self._placements.pop(uid, None)
+
+    def submit(
+        self,
+        operation: ToolProvenanceOperation,
+        inputs: Mapping[str, Follow],
+        *,
+        then: Sequence[ToolProvenanceOperation] = (),
+        placement: typing.Literal["nest", "detach", "replace"],
+        destination: str | None = None,
+        window_options: Mapping[str, typing.Any] | None = None,
+        output_name: str,
+        input_names: Mapping[str, str] | None = None,
+        reviewed_entries: tuple[CodeTrustEntry, ...] = (),
+    ) -> str:
+        """Resolve the explicitly selected entries and publish one calculation."""
+        (uid,) = self.submit_many(
+            [
+                OperationTarget(
+                    (operation, *then),
+                    inputs,
+                    destination,
+                    window_options,
+                    input_names=input_names,
+                    reviewed_entries=reviewed_entries,
+                )
+            ],
+            placement=placement,
+            output_name=output_name,
+        )
+        if placement == "replace":
+            self.manager._sigDataReplaced.emit()
+        return uid
+
+    def _bind_review(
+        self,
+        reviewed: Mapping[str, set[typing.Any]],
+        uid: str,
+        entries: tuple[CodeTrustEntry, ...],
+    ) -> None:
+        # Only a new step in this submission can acquire the approval.
+        # Existing inputs keep their own owners even for identical code.
+        if not entries or uid not in reviewed:
+            return
+        if any(entry.execution_identity() not in reviewed[uid] for entry in entries):
+            raise CancelledError("The reviewed code changed.")
+        placement = self._placements[uid]
+        self._placements[uid] = replace(
+            placement, reviewed_entries=placement.reviewed_entries + entries
+        )
+
+    def submit_many(
+        self,
+        targets: Sequence[OperationTarget],
+        *,
+        placement: typing.Literal["nest", "detach", "replace"],
+        output_name: str | None,
+    ) -> tuple[str, ...]:
+        """Prepare all inputs and window placements for a single publication."""
+        requests = {}
+        placements = {}
+        reviewed = {}
+        batch = len(targets) > 1
+        for target in targets:
+            destination = target.destination
+            if placement == "detach":
+                if destination is not None:
+                    raise ValueError("A top-level result has no destination window.")
+            elif destination is None:
+                raise ValueError("A child or replacement needs a destination window.")
+            elif placement == "nest":
+                # A placement alone must not capture an unrelated window.
+                self.manager._node_for_target(destination)
+            uid = (
+                typing.cast("str", destination)
+                if placement == "replace"
+                else self.manager._next_node_uid()
+            )
+            if uid in requests:
+                raise ValueError("Select each replacement window only once.")
+            requests[uid] = (target.operations, target.inputs)
+            label = None
+            if batch:
+                source_binding = target.inputs["data"]
+                label = (
+                    self.manager._node_for_target(source_binding.entry_id).display_text
+                    if isinstance(source_binding, Follow)
+                    else self.input_label(source_binding)
+                )
+            placements[uid] = _Placement(
+                destination if placement == "nest" else None,
+                None if placement == "replace" else target.window_options or {},
+                output_name,
+                label,
+                target.input_names,
+            )
+            if target.reviewed_entries:
+                reviewed[uid] = {
+                    entry.execution_identity() for entry in target.reviewed_entries
+                }
+
+        try:
+            with self.prepare_inputs() as rollback:
+                self._placements.update(placements)
+                sources = self.graph.submit_operations(
+                    requests,
+                    undo=rollback,
+                    bind_code=functools.partial(self._bind_review, reviewed)
+                    if reviewed
+                    else None,
+                    replace_existing=placement == "replace",
+                )
+                rollback.pop_all()
+        except BatchCalculationError as exc:
+            label = placements[exc.entry_id].batch_label
+            raise ValueError(f"Target: {label}\n{exc}") from exc
+        finally:
+            for uid in placements:
+                self._placements.pop(uid, None)
+        self._release_unused_inputs(sources)
+        return tuple(requests)
+
+    def _record_inputs(
+        self,
+        applications: tuple[Application, ...],
+        revision_id: str,
+        update: EvaluatedEntry,
+    ) -> _InputLabels:
+        """Keep the original labels while an edit uses the same operands."""
+        previous = update.previous.get(revision_id)
+        old = dict(self.revisions.input_labels(previous)) if previous else {}
+        unchanged = (
+            set(self.graph.history_inputs(previous)) if previous and old else set()
+        )
+        placement = self._placements.get(update.entry_id)
+        names = (
+            placement.input_names
+            if placement is not None and revision_id == update.revision.revision_id
+            else None
+        )
+        # Console expressions can outlive their windows. A group reads its
+        # external operands in the first application.
+        first = applications[1].operands[0][1] if len(applications) > 1 else revision_id
+        labels = {}
+        for origin, key in applications[0].operands:
+            slot = origin.slot
+            captured = update.captured.get((first, slot))
+            if captured is not None:
+                text, token = captured
+                labels[slot] = _InputLabel(
+                    slot, text or slot, token if origin.entry_id is not None else None
+                )
+                continue
+            label = old.get(slot)
+            if label is not None and (origin, key) in unchanged:
+                labels[slot] = label
+                continue
+            name = label.name if label is not None else slot
+            if names is not None:
+                name = names.get(slot, name)
+            uid = origin.entry_id
+            node = self.manager._tool_graph.nodes.get(uid) if uid is not None else None
+            if node is not None:
+                labels[slot] = _InputLabel(
+                    name,
+                    node.display_text.strip() or name,
+                    node.snapshot_token_for_role(origin.role),
+                )
+            elif name != slot:
+                labels[slot] = _InputLabel(name, name, None)
+        return tuple(labels.items())
+
+    def _presentation(
+        self,
+        revision: DataRevision,
+        output_name: str,
+        earlier: Mapping[str, DataRevision],
+        update: EvaluatedEntry,
+    ) -> tuple[str | None, _InputLabels]:
+        """Only names and labels belong to the Manager."""
+        producer = revision.producer
+        if not isinstance(producer, Application):
+            return None, ()
+        applications = recorded_group(producer, earlier.get) or (producer,)
+        name = producer.operation.preferred_replay_output_name() or output_name
+        alias = name if name != revision.history_output_name else None
+        return alias, self._record_inputs(applications, revision.revision_id, update)
+
+    def _draw_accepted(
+        self,
+        node: _ManagedWindowNode,
+        draw: Callable[[], Callable[[], None] | None],
+        notifications: list[Callable[[], None]],
+    ) -> None:
+        """Disable a failed view until it displays the current calculation."""
+        tool = node.tool_window
+        if tool is None:
+            return
+
+        def refresh():
+            notify = draw()
+            if tool._disabled_for_draw:
+                tool._disabled_for_draw = False
+                tool.setEnabled(True)
+            return notify
+
+        try:
+            if (notify := refresh()) is not None:
+                notifications.append(notify)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Could not draw the accepted calculation"
+            )
+            if tool.isEnabled():
+                tool._disabled_for_draw = True
+                tool.setEnabled(False)
+            # Clearing a result keeps its revision for existing views. A later
+            # editor command can replace the view without changing that ID.
+            token = node.snapshot_token
+
+            def retry() -> None:
+                if (
+                    self.manager._operations is not self
+                    or node.tool_window is not tool
+                    or not erlab.interactive.utils.qt_is_valid(tool)
+                    or node.uid not in self.graph
+                    or node.snapshot_token != token
+                ):
+                    return
+                with (
+                    self.manager._workspace_controller.defer_saves(),
+                    self.graph.deliver(),
+                ):
+                    with (
+                        node._suspend_descendant_propagation(),
+                        node._suspend_snapshot_updates(),
+                        QtCore.QSignalBlocker(tool),
+                    ):
+                        completed = refresh()
+                    if completed is not None:
+                        completed()
+
+            QtCore.QTimer.singleShot(0, functools.partial(notify_after_commit, retry))
+
+    @contextmanager
+    def _install(self, updates: tuple[EvaluatedEntry, ...]) -> Iterator[Installation]:
+        """Keep every affected view reversible until all installers succeed."""
+        for update in updates:
+            placement = self._placements.get(update.entry_id)
+            if placement is not None and placement.batch_label is not None:
+                with batch_target(placement.batch_label):
+                    erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
+                        update.data
+                    )
+
+        previews: list[
+            tuple[
+                _ManagedWindowNode, Callable[[], Callable[[], None] | None] | None, bool
+            ]
+        ] = []
+        attachments: dict[_ManagedWindowNode, Callable[[], None]] = {}
+        views: list[Callable[[], None]] = []
+        added: dict[str, None] = {}
+        review_editor = False
+        approval = self._input_review or _InputReview(self.manager)
+
+        def bind() -> None:
+            for update in updates:
+                # The graph retains the accepted operands. A window can now
+                # release its references to the previous calculation.
+                node = self.manager._node_for_target(update.entry_id)
+                self.graph.retain_inputs(node, ())
+
+        @self.manager._workspace_controller.defer_saves()
+        def after_commit() -> None:
+            for node in attachments:
+                node._claim_tool_window()
+            for script in scripts:
+                self.manager._workspace_state.extension_scripts.remember_verified_source(
+                    script.record.script_name,
+                    script.record.source_hash,
+                    script.source_bytes,
+                )
+            for key in published:
+                self.graph.on_release(key, self.revisions.release_graph_result)
+            with (
+                self.manager._workspace_ui_refresh_context()
+                if approval.decision is not None
+                else nullcontext()
+            ):
+                self._publish_input_review(approval)
+                for update in updates:
+                    uid = update.entry_id
+                    if uid in added:
+                        notify_after_commit(self.manager._mark_node_added, uid)
+                    elif (
+                        update.source_changed and update.rename is None
+                    ) or update.calculation is not None:
+                        notify_after_commit(self.manager._mark_node_data_dirty, uid)
+                    else:
+                        notify_after_commit(self.manager._mark_node_state_dirty, uid)
+            # A child QObject can signal even if its editor is blocked. Never
+            # change any live controls while an update can still be rejected.
+            completed: list[Callable[[], None]] = []
+            for node, draw, _ in previews:
+                tool = node.tool_window
+                if tool is not None and node in attachments:
+                    # Approval can update the fit and emit child control signals.
+                    notify_after_commit(attachments[node])
+                    notify_after_commit(tool._use_graph_inputs, restored=False)
+                    notify_after_commit(tool._finish_manager_binding)
+                if draw is not None and tool is not None:
+                    with (
+                        node._suspend_descendant_propagation(),
+                        node._suspend_snapshot_updates(),
+                        QtCore.QSignalBlocker(tool),
+                    ):
+                        notify_after_commit(self._draw_accepted, node, draw, completed)
+            for uid in added:
+                notify_after_commit(self.manager._insert_imagetool_row, uid)
+            for uid in added:
+                # A previous observer can close another result.
+                window = self.manager._tool_graph.nodes.get(uid)
+                if window is not None and window.is_imagetool:
+                    notify_after_commit(window.show)
+            for publish in views:
+                notify_after_commit(publish)
+            for notify in completed:
+                notify_after_commit(notify)
+            for node, _, changed in previews:
+                notify_after_commit(self.manager.tree_view.refresh, node.uid)
+                if not changed:
+                    continue
+                tool = node.tool_window
+                if tool is None:
+                    continue
+                notify_after_commit(
+                    node._schedule_snapshot_token_refresh, defer_refresh=True
+                )
+                notify_after_commit(tool._refresh_source_status_widget)
+                notify_after_commit(tool._notify_provenance_changed)
+                notify_after_commit(tool.sigDataChanged.emit)
+                notify_after_commit(tool.sigInfoChanged.emit)
+            notify_after_commit(
+                self.manager._schedule_selected_details_refresh,
+                changed_uids={update.entry_id for update in updates},
+            )
+
+        published: set[str] = set()
+        workspace = self.manager._workspace_controller
+        with (
+            self.installing_entries(update.entry_id for update in updates),
+            ExitStack() as blockers,
+            ExitStack() as rollback,
+        ):
+            # Restore the windows before discarding the revisions they may still use.
+            revisions = rollback.enter_context(ExitStack())
+
+            def track_revision(key: str) -> None:
+                published.add(key)
+                revisions.callback(self.revisions.discard_unpublished, key)
+
+            for update in updates:
+                uid = update.entry_id
+                node = self.manager._tool_graph.nodes.get(uid)
+                if update.revision.revision_id not in self.revisions:
+                    track_revision(update.revision.revision_id)
+                if update.display is not None:
+                    track_revision(update.display.revision.revision_id)
+                placement = self._placements.get(uid)
+                if placement is not None and placement.editor is not None:
+                    node = placement.editor
+                    if update.calculation is None or node.tool_window is None:
+                        raise ValueError("The editor is no longer available")
+                    tool = node.tool_window
+                    initial = tool._calculation_inputs()
+                    accepted = update.calculation.checked_inputs(initial)
+                    rollback.callback(tool._bind_calculation_inputs, initial)
+                    tool._bind_calculation_inputs(accepted)
+                    attachments[node] = node._prepare_tool_window(
+                        node.tool_window, rollback
+                    )
+                    added[uid] = None
+                    rollback.callback(self.manager._unregister_node_view, uid)
+                    self.manager._register_child_node(node)
+                    application = update.calculation.application
+                    if application is None or application.is_source_view:
+                        # The window already displays this input and its calibration.
+                        previews.append((node, None, update.source_changed))
+                        continue
+                if node is not None:
+                    if update.calculation is not None:
+                        if (
+                            node.tool_window is None
+                            and node.pending_workspace_tool_payload is None
+                        ):
+                            raise ValueError("The calculation is no longer available")
+                        tool = node.tool_window
+                        # A data update of an existing code-free editor cannot
+                        # introduce a new owner. Selections also belong to the graph.
+                        calculation = update.calculation
+                        review_editor |= (
+                            placement is not None
+                            or tool is None
+                            or tool._CODE_TRUST_DOMAIN is not None
+                            or not calculation.inputs_changed
+                            or (
+                                calculation.application is not None
+                                and calculation.application.code_owner is not None
+                            )
+                            or any(
+                                any(item.code_owners)
+                                for item in calculation.entry.tracked_inputs
+                            )
+                        )
+                        draw = (
+                            None
+                            if tool is None
+                            else tool._prepare_editor_change(update.calculation)
+                        )
+                        previews.append((node, draw, update.source_changed))
+                else:
+                    added[uid] = None
+            with approval.stack.pop_all() as review:
+                try:
+                    # Check the proposed graph while all the windows are reversible.
+                    edits = self._reviewed_entries(
+                        published={update.entry_id for update in updates}
+                    )
+                    if (
+                        edits
+                        or attachments
+                        or review_editor
+                        or any(update.replayed for update in updates)
+                    ):
+                        approval.required = review.enter_context(
+                            workspace.local_provenance_change(
+                                edited_entries=edits,
+                                execution_entries=edits,
+                                source_owners={
+                                    update.entry_id: (update.forked_from,)
+                                    for update in updates
+                                    if update.forked_from is not None
+                                },
+                                publish_trust=approval.reviewed,
+                            )
+                        )
+                    for update in updates:
+                        uid = update.entry_id
+                        placement = self._placements.get(uid)
+                        if uid in added and update.calculation is None:
+                            rollback.callback(self._remove_uncommitted_window, uid)
+                        elif update.calculation is None:
+                            node = self.manager._node_for_target(uid)
+                            if update.rename is not None:
+                                self._stage_revision(node, rollback)
+                                views.append(
+                                    node._stage_rename(
+                                        rollback,
+                                        update.rename.name,
+                                    )
+                                )
+                            elif node.is_imagetool:
+                                if node.imagetool is None:
+                                    self.manager.get_imagetool(uid)
+                                keep_history = (
+                                    placement is None
+                                    and node.slicer_area._can_keep_axis_history(
+                                        update.data
+                                    )
+                                )
+                                views.append(
+                                    blockers.enter_context(
+                                        node._stage_data_installation(
+                                            rollback,
+                                            keep_history=keep_history,
+                                        )
+                                    )
+                                )
+                        with batch_target(placement.batch_label if placement else None):
+                            self._install_row(
+                                update,
+                                placement,
+                                track_revision,
+                                revisions,
+                            )
+                    for update in updates:
+                        key = update.revision.revision_id
+                        if (
+                            update.calculation is None
+                            and key in self.revisions
+                            and not self.revisions.has_data(key)
+                            and update.payload is not None
+                        ):
+                            # Revert can make an intermediate result the source again.
+                            self.revisions.attach_checkpoint(key, update.data)
+                            rollback.callback(self.revisions.release_checkpoint, key)
+                    # Constructing a view can run Qt callbacks.
+                    scripts = self._check_routines(updates)
+                    yield Installation(
+                        review=review.close if approval.required else None,
+                        bind=bind,
+                        after_commit=after_commit,
+                    )
+                except BaseException:
+                    rollback.close()
+                    raise
+                rollback.pop_all()
+
+    def _check_routines(
+        self, updates: tuple[EvaluatedEntry, ...]
+    ) -> tuple[_PinnedScript, ...]:
+        """Recheck each new routine once, including steps without a window."""
+        scripts = {}
+        for update in updates:
+            for revision in (update.revision, *update.earlier):
+                step = revision.producer
+                if not isinstance(step, Application) or not isinstance(
+                    step.operation, ExtensionRoutineOperation
+                ):
+                    continue
+                op = step.operation
+                key = op.script_name, op.source_hash, op.routine_id
+                if key not in scripts and not self.graph.has_revision(
+                    revision.revision_id
+                ):
+                    scripts[key] = (
+                        self.manager._extensions.execution._require_current_capability(
+                            op.script_name, op.source_hash, "routine", op.routine_id
+                        )
+                    )
+        return tuple(scripts.values())
+
+    def _remove_uncommitted_window(self, uid: str) -> None:
+        node = self.manager._tool_graph.nodes.get(uid)
+        if node is not None:
+            from erlab.interactive.imagetool.manager._wrapper import _ImageToolWrapper
+
+            if isinstance(node, _ImageToolWrapper):
+                # Rollback still owns this hidden window during document close.
+                self.manager._remove_imagetool(
+                    node.index, update_view=False, preflight=False
+                )
+            else:
+                self.manager._remove_uid_target(uid, update_view=False, preflight=False)
+
+    def _install_row(
+        self,
+        update: EvaluatedEntry,
+        destination: _Placement | None,
+        track_revision: Callable[[str], None],
+        rollback: ExitStack,
+    ) -> None:
+        uid = update.entry_id
+        node = self.manager._tool_graph.nodes.get(uid)
+        if update.forked_from is not None:
+            destination = _Placement(None, {}, self.output_name(update.forked_from))
+        if destination is not None and destination.output_name is not None:
+            name = destination.output_name
+        elif update.calculation is not None:
+            name = update.revision.history_output_name or "result"
+        elif update.revision.revision_id in self.revisions:
+            name = self.revisions.output_name(update.revision.revision_id)
+        else:
+            name = self.output_name(uid)
+        # An edited or refreshed step can have no window of its own. Its row
+        # needs the recorded inputs while the graph owns the calculated array.
+        earlier = {rev.revision_id: rev for rev in update.earlier}
+        for revision in earlier.values():
+            key = revision.revision_id
+            if key in self.revisions:
+                continue
+            alias, labels = self._presentation(
+                revision,
+                revision.history_output_name or name,
+                earlier,
+                update,
+            )
+            track_revision(key)
+            self.revisions.add(
+                revision_id=key,
+                output_alias=alias,
+                source_owner_uid=uid,
+                graph_owned=True,
+                input_labels=labels,
+            )
+        alias, labels = self._presentation(update.revision, name, earlier, update)
+        if update.calculation is not None and node is not None:
+            if update.source_changed:
+                self._stage_revision(node, rollback, update.calculation)
+            if update.revision.revision_id in self.revisions:
+                return
+            self.revisions.add(
+                revision_id=update.revision.revision_id,
+                source_owner_uid=uid,
+                graph_owned=True,
+                output_alias=alias,
+                input_labels=labels,
+            )
+            return
+        spec = None
+        if update.revision.producer is None and (update.source_changed or node is None):
+            spec = self.revisions.copy_provenance(update.revision.revision_id)
+
+        filter_installed = False
+        if update.rename is not None:
+            if node is None:
+                raise RuntimeError("The window closed before the rename")
+        elif update.source_changed or node is None:
+            options = dict(destination.window_options or {}) if destination else {}
+            options.update(
+                image_file_options(
+                    update.revision,
+                    spec,
+                    update.session_file,
+                    restoring=node is not None
+                    and self.graph.has_revision(update.revision.revision_id),
+                )
+            )
+            if node is None:
+                if destination is None or destination.window_options is None:
+                    raise RuntimeError("The destination window is no longer available.")
+                if update.display is not None and options.get("state") is not None:
+                    options["_filter_checkpoint"] = (
+                        update.display.filter,
+                        update.display.data,
+                    )
+                    filter_installed = True
+                tool = self._result_window(update, options)
+                try:
+                    if destination.parent is None:
+                        self.manager.add_imagetool(
+                            tool, uid=uid, _defer_view=True, provenance_spec=spec
+                        )
+                    else:
+                        self.manager.add_imagetool_child(
+                            tool,
+                            destination.parent,
+                            uid=uid,
+                            _defer_view=True,
+                            provenance_spec=spec,
+                        )
+                except Exception:
+                    # The installer can only roll back rows registered with the Manager.
+                    if uid not in self.manager._tool_graph.nodes:
+                        tool.close()
+                        tool.deleteLater()
+                    raise
+                node = self.manager._node_for_target(uid)
+            elif self.graph.changes_storage_only(update):
+                # Only the backing changed. Figures can keep their snapshot
+                # references. A recalculated filter gets its own display token below.
+                with (
+                    node._suspend_descendant_propagation(),
+                    node._suspend_snapshot_updates(),
+                ):
+                    node.slicer_area._install_calculation_layout(
+                        update.data, restore_filter=False
+                    )
+                    node.set_displayed_provenance(spec, advance_snapshot=False)
+            else:
+                node._install_graph_source(
+                    protected_data(update.data),
+                    spec,
+                    file_options=options,
+                )
+        if update.revision.revision_id not in self.revisions:
+            self.revisions.adopt_result(
+                update.revision.revision_id,
+                update.payload,
+                spec,
+                uid,
+                output_alias=alias,
+                input_labels=labels,
+            )
+        if update.source_changed:
+            node.restore_current_revision_id(update.revision.revision_id)
+        if update.rename is None and (
+            update.display is not None or not update.source_changed
+        ):
+            if not filter_installed:
+                self._install_display(node, update)
+            node._stage_displayed_snapshot_token(filtered=update.display is not None)
+        self._bind_display(node, update)
+
+    def _install_display(
+        self,
+        node: _ManagedWindowNode,
+        update: EvaluatedEntry,
+    ) -> None:
+        area = node.slicer_area
+        displayed = update.display
+        with (
+            node._suspend_descendant_propagation(),
+            node._suspend_snapshot_updates(),
+        ):
+            if displayed is None:
+                area._apply_filter_func(None, accept=True)
+            else:
+                area._apply_filter_result(
+                    displayed.data,
+                    displayed.filter.apply,
+                    view=displayed.filter,
+                    accept=True,
+                )
+
+    def _bind_display(self, node: _ManagedWindowNode, update: EvaluatedEntry) -> None:
+        displayed = update.display
+        if displayed is None:
+            key = update.revision.revision_id
+        else:
+            key = displayed.revision.revision_id
+            self.revisions.adopt_result(key, displayed.payload, None, node.uid)
+        node.bind_displayed_revision(key)
+
+    def input_label(self, binding: Follow | Pin | FileSource) -> str:
+        """Name the visible source, including a retained input of a closed window."""
+        if isinstance(binding, FileSource):
+            return pathlib.Path(binding.path).name
+        if isinstance(binding, Pin):
+            return "Saved input"
+        source = self.manager._tool_graph.nodes.get(binding.entry_id)
+        if source is None:
+            recorded = self.graph.retained_input(binding, reload=False)
+            if recorded is None:
+                return "Missing input"
+            paths = self.revisions.file_paths(recorded.revision_id, primary_only=True)
+            if path := next(paths, None):
+                return f"{pathlib.Path(path).name} · closed"
+            return "Closed window · saved input"
+        label = window_source_label(self.manager, source)
+        if binding.selector != "displayed":
+            label += f" ({binding.selector})"
+        return label
+
+    @staticmethod
+    def _result_window(
+        update: EvaluatedEntry, options: Mapping[str, typing.Any]
+    ) -> ImageTool:
+        """Construct a hidden result. Only the accepted graph can show it."""
+        kwargs = {
+            "_in_manager": True,
+            "_defer_initial_update": False,
+            **options,
+            "_accepted_image": True,
+        }
+        return erlab.interactive.imagetool.ImageTool(
+            protected_data(update.data), **kwargs
+        )
+
+    def window_loaded(self, uid: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return node is not None and node.window is not None
+
+    def open_window(self, uid: str) -> bool:
+        node = self.manager._tool_graph.nodes.get(uid)
+        return (
+            node is not None
+            and node.materialize_pending_workspace_payload()
+            and node.window is not None
+        )
+
+    def apply_editor_inputs(
+        self,
+        uid: str,
+        resolved: dict[str, xr.DataArray],
+        refreshed: tuple[ScriptInput, ...],
+        publish: Callable[[ProvenanceGraph | None], AbstractContextManager[None]],
+    ) -> bool:
+        node = self.manager._child_node(uid)
+        tool = node.tool_window
+        if tool is None or self.manager._operations is not self:
+            return False
+
+        @contextmanager
+        def accept() -> Iterator[None]:
+            current = self.manager._tool_graph.nodes.get(uid)
+            with (
+                self.manager._workspace_controller.local_provenance_change(),
+                publish(
+                    node.graph if current is node and node.tool_window is tool else None
+                ),
+            ):
+                yield
+
+        updated = tool._apply_inputs(resolved, refreshed, publication_context=accept)
+        node._sync_input_readers()
+        node._notify_change(_ManagedNodeChange.ROW)
+        return updated
+
+    def show_reload_problem(self, problem: str) -> None:
+        erlab.interactive.utils._show_reload_unavailable_dialog(self.manager, problem)
+
+    def choose_destination(
+        self, updates: Mapping[str, xr.DataArray], targets: tuple[str, ...]
+    ) -> typing.Literal["replace"] | dict[str, str] | None:
+        match self.manager._lineage_controller._choose_reload_commit(updates):
+            case "replace":
+                return "replace"
+            case "new":
+                return {key: self.manager._next_node_uid() for key in targets}
+            case _:
+                return None
+
+    def update(
+        self,
+        uid: str,
+        *,
+        reload: bool = False,
+        reloaded_uids: set[str] | None = None,
+        automatic: bool = False,
+        if_needed: bool = False,
+        continuations: tuple[str, ...] = (),
+    ) -> bool:
+        if uid not in self.manager._tool_graph.nodes:
+            return False
+        try:
+            if not self.graph.request_update(
+                uid,
+                reload=reload,
+                reloaded_uids=reloaded_uids,
+                automatic=automatic,
+                if_needed=if_needed,
+                continuations=continuations,
+            ):
+                return False
+        except (CancelledError, _TrustedProvenanceReplayCancelled):
+            return False
+        except Exception as exc:
+            if automatic:
+                raise
+            self._update_failed(exc)
+            return False
+        self.manager._schedule_selected_details_refresh(changed_uids={uid})
+        return True

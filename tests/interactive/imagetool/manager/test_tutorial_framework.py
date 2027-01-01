@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from unittest import mock
 
 import pytest
 from qtpy import QtCore, QtGui, QtTest, QtWidgets
@@ -1077,7 +1078,13 @@ def test_transient_missing_target_waits_without_retry(qtbot) -> None:
         timeout_ms=1000,
         retry_interval_ms=5,
     )
-    with contextlib.closing(tutorial.TourController([step], window)) as controller:
+    # Keep the target changes inside the deadline while Qt processes deletion.
+    # The next test covers expiration.
+    with (
+        mock.patch.object(tutorial, "time") as clock,
+        contextlib.closing(tutorial.TourController([step], window)) as controller,
+    ):
+        clock.monotonic.return_value = 0.0
         controller.start()
         qtbot.waitUntil(lambda: bool(controller._overlays))
         card = controller._card
@@ -1092,6 +1099,7 @@ def test_transient_missing_target_waits_without_retry(qtbot) -> None:
         controller.notify_state_changed()
         assert controller.is_running
         assert card.continue_button.isEnabled()
+        clock.monotonic.return_value = 0.5
         target.deleteLater()
         qtbot.waitUntil(lambda: not erlab.interactive.utils.qt_is_valid(target))
         controller.notify_state_changed()

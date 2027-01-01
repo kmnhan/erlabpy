@@ -9,26 +9,26 @@ from matplotlib.figure import Figure
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab.interactive._stylesheets
+from erlab._provenance._model import FileDataSelection
+from erlab._provenance._operations import GaussianFilterOperation
 from erlab.interactive._figurecomposer import (
     FigureAxesSelectionState,
     FigureComposerTool,
     FigureOperationState,
     FigureSourceState,
 )
+from erlab.interactive._figurecomposer._sources import ArraySourcePayload
 from erlab.interactive.imagetool import itool
-from erlab.interactive.imagetool._provenance._model import FileDataSelection
-from erlab.interactive.imagetool._provenance._operations import GaussianFilterOperation
 from erlab.interactive.imagetool.manager._figurecomposer import _dialogs
+from tests.interactive.imagetool.manager.figurecomposer._common import (
+    _materialized_figure_tool,
+    _render_figure_composer_rgba,
+    _SourcePickerDummyTool,
+)
 from tests.interactive.imagetool.manager.helpers import (
     _exec_generated_code,
     select_child_tool,
     select_tools,
-)
-
-from ._common import (
-    _materialized_figure_tool,
-    _render_figure_composer_rgba,
-    _SourcePickerDummyTool,
 )
 
 if typing.TYPE_CHECKING:
@@ -55,6 +55,7 @@ def _source_picker_item(
 
 def test_manager_figure_action_replace_source_keeps_recipe_steps(
     qtbot,
+    tmp_path,
     monkeypatch,
     manager_context: Callable[
         ..., typing.ContextManager[erlab.interactive.imagetool.manager.ImageToolManager]
@@ -82,6 +83,8 @@ def test_manager_figure_action_replace_source_keeps_recipe_steps(
         figure_tool = manager._child_node(figure_uid).tool_window
         assert isinstance(figure_tool, FigureComposerTool)
         operation_count = len(figure_tool.tool_status.operations)
+        graph = manager._operations.graph
+        assert graph.followed_entries(figure_uid) == {manager._node_for_target(0).uid}
 
         select_tools(manager, [1])
 
@@ -125,6 +128,24 @@ def test_manager_figure_action_replace_source_keeps_recipe_steps(
         assert source.name == "first"
         assert source.node_uid == manager._node_for_target(1).uid
         assert "second" not in figure_tool.source_data()
+        assert graph.followed_entries(figure_uid) == {source.node_uid}
+
+        figure_tool.hide()
+        path = tmp_path / "replaced.itws"
+        workspace = manager._workspace_controller
+        workspace.saving._save_workspace_document(path)
+        assert workspace.loading._load_workspace_file(
+            path, replace=True, associate=False, mark_dirty=False, select=False
+        )
+        restored = _materialized_figure_tool(manager, figure_uid)
+        assert len(restored.tool_status.operations) == operation_count
+        (saved_source,) = restored.source_states()
+        assert saved_source.name == "first"
+        assert saved_source.node_uid == manager._node_for_target(1).uid
+        assert manager._operations.graph.followed_entries(figure_uid) == {
+            saved_source.node_uid
+        }
+        xr.testing.assert_identical(restored.source_data()["first"], second)
 
 
 def test_manager_figure_sources_reveal_associated_imagetool_rows(
@@ -263,7 +284,7 @@ def test_manager_figure_source_row_refresh_updates_only_selected_source(
             {"first": updated_first, "second": original_second},
         )
         assert isinstance(namespace["fig"], Figure)
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -319,34 +340,47 @@ def test_manager_figure_source_refresh_after_imagetool_rename(
         revisions = manager._provenance_revisions
         original_source = revisions.resolve_data(source_revision)
         original_displayed = revisions.resolve_data(displayed_revision)
-        original_source_record = revisions.get(source_revision)
-        original_displayed_record = revisions.get(displayed_revision)
+        original_source_record = revisions.copy_provenance(source_revision)
+        original_displayed_record = revisions.copy_provenance(displayed_revision)
         expected_displayed = original_displayed.rename("renamed")
 
-        manager.rename_imagetool(0, "renamed")
+        # A reader of the old display must see the same values across Refresh.
+        with revisions.retain((source_revision, displayed_revision)):
+            manager.rename_imagetool(0, "renamed")
 
-        assert manager._figure_workflows._refresh_figure_source(
-            figure_uid, figure_source.name
-        )
-        xr.testing.assert_identical(
-            figure_tool.source_data()[figure_source.name], expected_displayed
-        )
-        for role, previous_revision, expected in (
-            ("source", source_revision, data.rename("renamed")),
-            ("displayed", displayed_revision, expected_displayed),
-        ):
-            revision_id = node.revision_id_for_role(role)
-            assert revision_id != previous_revision
-            revisions.bind(revision_id, node.provenance_for_role(role))
-            xr.testing.assert_identical(revisions.resolve_data(revision_id), expected)
-        assert revisions.get(source_revision) == original_source_record
-        assert revisions.get(displayed_revision) == original_displayed_record
-        xr.testing.assert_identical(
-            revisions.resolve_data(source_revision), original_source
-        )
-        xr.testing.assert_identical(
-            revisions.resolve_data(displayed_revision), original_displayed
-        )
+            assert manager._figure_workflows._refresh_figure_source(
+                figure_uid, figure_source.name
+            )
+            xr.testing.assert_identical(
+                figure_tool.source_data()[figure_source.name], expected_displayed
+            )
+            for role, previous_revision, expected in (
+                ("source", source_revision, data.rename("renamed")),
+                ("displayed", displayed_revision, expected_displayed),
+            ):
+                revision_id = node.revision_id_for_role(role)
+                assert revision_id != previous_revision
+                captured = manager._script_input_for_node(node, data_role=role)
+                assert captured.revision_id == revision_id
+                if filtered:
+                    assert captured.provenance_spec is None
+                    xr.testing.assert_identical(
+                        manager._operations.graph.data(revision_id), expected
+                    )
+                xr.testing.assert_identical(
+                    revisions.resolve_data(revision_id), expected
+                )
+            assert revisions.copy_provenance(source_revision) == original_source_record
+            assert (
+                revisions.copy_provenance(displayed_revision)
+                == original_displayed_record
+            )
+            xr.testing.assert_identical(
+                revisions.resolve_data(source_revision), original_source
+            )
+            xr.testing.assert_identical(
+                revisions.resolve_data(displayed_revision), original_displayed
+            )
 
         workspace_path = tmp_path / "renamed.itws"
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
@@ -431,7 +465,7 @@ def test_manager_figure_refresh_sources_updates_live_sources_and_skips_detached(
         assert figure_tool.tool_status.operations == operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
         assert figure_tool._operation_render_errors == {}
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -508,11 +542,8 @@ def test_manager_figure_source_only_append_uses_readable_conflict_suffix(
         figure_tool = manager._child_node(figure_uid).tool_window
         assert isinstance(figure_tool, FigureComposerTool)
 
-        _resolved_targets, sources, source_data = (
-            manager._figure_workflows._figure_sources_from_targets((1,))
-        )
-        manager._figure_workflows._add_sources_to_figure(
-            figure_uid, sources, source_data, show=False
+        assert manager._figure_workflows._add_figure_sources_from_targets(
+            figure_uid, (1,)
         )
 
         assert tuple(source.name for source in figure_tool.source_states()) == (
@@ -553,19 +584,15 @@ def test_manager_figure_source_helper_edge_contracts(
             == figure_uid
         )
 
-        source_states = figure_tool.source_states()
-        source_data = figure_tool.source_data()
-        source_alias = source_states[0].name
+        source_alias = figure_tool.source_states()[0].name
         replacement_source = FigureSourceState(
             name="replacement",
             label="replacement",
             node_uid=image_uid,
         )
-        assert not manager._figure_workflows._add_sources_to_figure(
-            "missing",
-            source_states,
-            source_data,
-            show=False,
+        payload = ArraySourcePayload(data)
+        assert not manager._figure_workflows._add_figure_sources_from_targets(
+            "missing", (0,)
         )
         assert (
             manager._figure_workflows._figure_source_state(figure_tool, "missing")
@@ -578,19 +605,8 @@ def test_manager_figure_source_helper_edge_contracts(
         assert not manager._figure_workflows._refresh_figure_source(
             figure_uid, "missing"
         )
-        assert not manager._figure_workflows._replace_figure_source(
-            figure_uid,
-            source_alias,
-            (),
-            {},
-            show=False,
-        )
-        assert not manager._figure_workflows._replace_figure_source(
-            figure_uid,
-            source_alias,
-            (replacement_source,),
-            {},
-            show=False,
+        assert not manager._figure_workflows._replace_figure_source_payload(
+            "missing", source_alias, replacement_source, payload
         )
 
         with monkeypatch.context() as context:
@@ -599,18 +615,11 @@ def test_manager_figure_source_helper_edge_contracts(
                 "_is_figure_uid",
                 lambda uid: uid in {figure_uid, child_uid},
             )
-            assert not manager._figure_workflows._add_sources_to_figure(
-                child_uid,
-                source_states,
-                source_data,
-                show=False,
+            assert not manager._figure_workflows._add_figure_sources_from_targets(
+                child_uid, (0,)
             )
-            assert not manager._figure_workflows._replace_figure_source(
-                child_uid,
-                source_alias,
-                (replacement_source,),
-                {"replacement": data},
-                show=False,
+            assert not manager._figure_workflows._replace_figure_source_payload(
+                child_uid, source_alias, replacement_source, payload
             )
             assert (
                 manager._figure_workflows._figure_source_live_node(
@@ -623,14 +632,9 @@ def test_manager_figure_source_helper_edge_contracts(
             )
 
         with monkeypatch.context() as context:
-            context.setattr(figure_tool, "replace_source", lambda *_args: False)
             context.setattr(figure_tool, "replace_source_payload", lambda *_args: False)
-            assert not manager._figure_workflows._replace_figure_source(
-                figure_uid,
-                source_alias,
-                (replacement_source,),
-                {"replacement": data},
-                show=False,
+            assert not manager._figure_workflows._replace_figure_source_payload(
+                figure_uid, source_alias, replacement_source, payload
             )
             assert not manager._figure_workflows._refresh_figure_source(
                 figure_uid, source_alias
@@ -711,7 +715,11 @@ def test_manager_figure_source_helper_edge_contracts(
             context.setattr(
                 manager._figure_workflows,
                 "_capture_figure_sources",
-                lambda _targets: (source_states, figure_tool.source_payloads(), {}),
+                lambda _targets: (
+                    figure_tool.source_states(),
+                    figure_tool.source_payloads(),
+                    {},
+                ),
             )
             context.setattr(
                 manager._figure_workflows,
@@ -799,7 +807,7 @@ def test_manager_figure_action_add_source_only_keeps_recipe_steps(
             "first",
             "second",
         }
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -948,7 +956,7 @@ def test_figure_sources_add_button_adds_imagetool_sources(
 
         assert len(figure_tool.tool_status.operations) == operation_count
         assert {source.name for source in figure_tool.source_states()} == {"first"}
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid not in snapshot["dirty_data"]
         assert figure_uid not in snapshot["dirty_state"]
 
@@ -967,7 +975,7 @@ def test_figure_sources_add_button_adds_imagetool_sources(
         xr.testing.assert_identical(
             figure_tool.source_data()["second"], second.rename("second")
         )
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -1010,7 +1018,7 @@ def test_manager_figure_source_add_reports_partial_rejection(
             itool(incompatible, manager=True, replace=0)
         manager._workspace_controller._mark_workspace_clean()
 
-        assert manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert manager._figure_workflows._add_figure_sources_from_targets(
             figure_uid, (0, 1), show=False
         )
 
@@ -1018,7 +1026,7 @@ def test_manager_figure_source_add_reports_partial_rejection(
         xr.testing.assert_identical(figure_tool.source_data()["second"], second)
         assert figure_tool.tool_status.operations == original_operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -1031,7 +1039,7 @@ def test_manager_figure_source_add_reports_partial_rejection(
         )
         assert figure_tool.tool_status.operations == original_operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 
@@ -1072,12 +1080,12 @@ def test_manager_rejected_source_update_does_not_mark_dirty_or_add_step(
             itool(incompatible, manager=True, replace=0)
         manager._workspace_controller._mark_workspace_clean()
 
-        assert not manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert not manager._figure_workflows._add_figure_sources_from_targets(
             figure_uid, (0,), show=False
         )
         xr.testing.assert_identical(figure_tool.source_data()["data"], original_data)
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid not in snapshot["dirty_data"]
         assert figure_uid not in snapshot["dirty_state"]
 
@@ -1091,7 +1099,7 @@ def test_manager_rejected_source_update_does_not_mark_dirty_or_add_step(
         xr.testing.assert_identical(figure_tool.source_data()["data"], original_data)
         assert figure_tool.tool_status.operations == original_operations
         assert not figure_tool.source_panel.source_status_label.isHidden()
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid not in snapshot["dirty_data"]
         assert figure_uid not in snapshot["dirty_state"]
 
@@ -1156,7 +1164,7 @@ def test_figure_sources_drag_mime_adds_root_and_child_imagetools(
             figure_tool.source_data()[child_source_name], child_data.rename("child")
         )
 
-        assert not manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert not manager._figure_workflows._add_figure_sources_from_targets(
             figure_uid, (figure_uid,), show=False
         )
         assert not manager._figure_workflows._request_add_sources_to_figure(
@@ -1172,13 +1180,13 @@ def test_figure_sources_drag_mime_adds_root_and_child_imagetools(
             "add_source_payloads",
             lambda *_args, **_kwargs: False,
         )
-        assert not manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert not manager._figure_workflows._add_figure_sources_from_targets(
             figure_uid, (second_uid,), show=False
         )
         monkeypatch.setattr(figure_tool, "add_source_payloads", original_add_sources)
 
         source_names = tuple(figure_tool.source_data())
-        assert manager._figure_workflows._add_imagetool_sources_to_figure(
+        assert manager._figure_workflows._add_figure_sources_from_targets(
             figure_uid, (second_uid, figure_uid), show=False
         )
         assert tuple(figure_tool.source_data()) == source_names
@@ -1216,12 +1224,13 @@ def test_manager_figure_remove_unused_source_persists_workspace(
         assert figure_uid is not None
         figure_tool = manager._child_node(figure_uid).tool_window
         assert isinstance(figure_tool, FigureComposerTool)
-        _resolved_targets, sources, source_data = (
-            manager._figure_workflows._figure_sources_from_targets((1,))
+        assert manager._figure_workflows._add_figure_sources_from_targets(
+            figure_uid, (1,)
         )
-        [source] = sources
-        manager._figure_workflows._add_sources_to_figure(
-            figure_uid, sources, source_data, show=False
+        source = next(
+            source
+            for source in figure_tool.source_states()
+            if source.node_uid == manager._node_for_target(1).uid
         )
         assert source.name in figure_tool.source_data()
         manager._workspace_controller._mark_workspace_clean()
@@ -1238,7 +1247,7 @@ def test_manager_figure_remove_unused_source_persists_workspace(
         assert source.name not in {
             source.name for source in figure_tool.source_states()
         }
-        snapshot = manager._workspace_controller._workspace_state_snapshot()
+        snapshot = manager._workspace_state.snapshot()
         assert figure_uid in snapshot["dirty_data"]
         assert figure_uid in snapshot["dirty_state"]
 

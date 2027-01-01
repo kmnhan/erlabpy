@@ -313,24 +313,39 @@ def test_copy_workspace_file_linux_reflink(monkeypatch, copy_paths, allow_byte_c
     assert destination.read_bytes() == source.read_bytes()
 
 
-@pytest.mark.parametrize("code", sorted(workspace_file_copy._UNSUPPORTED_CLONE_ERRNOS))
-@pytest.mark.parametrize("allow_byte_copy", [False, True])
-def test_copy_workspace_file_linux_unsupported_reflink(
-    monkeypatch, copy_paths, code, allow_byte_copy
-):
+@pytest.fixture
+def reflink_files(monkeypatch, copy_paths, code):
     fcntl = pytest.importorskip("fcntl")
+    # Keep the actual streams. Another thread can reuse a closed descriptor.
+    streams = {}
+    original_open = pathlib.Path.open
 
-    source, destination = copy_paths
-    file_descriptors = []
+    def track_open(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        if path in copy_paths:
+            streams.setdefault(path, stream)
+        return stream
 
     def ioctl(dst_fd, _request, src_fd):
-        file_descriptors.extend((src_fd, dst_fd))
+        source, destination = copy_paths
+        assert streams[source].fileno() == src_fd
+        assert streams[destination].fileno() == dst_fd
         os.write(dst_fd, b"partial")
-        raise OSError(code, "no reflinks")
+        raise OSError(code, "Cannot clone source")
 
+    monkeypatch.setattr(pathlib.Path, "open", track_open)
     monkeypatch.setattr(workspace_file_copy.sys, "platform", "linux")
     monkeypatch.setattr(fcntl, "FICLONE", 123456, raising=False)
     monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    return streams
+
+
+@pytest.mark.parametrize("code", sorted(workspace_file_copy._UNSUPPORTED_CLONE_ERRNOS))
+@pytest.mark.parametrize("allow_byte_copy", [False, True])
+def test_copy_workspace_file_linux_unsupported_reflink(
+    monkeypatch, copy_paths, reflink_files, allow_byte_copy
+):
+    source, destination = copy_paths
     if not allow_byte_copy:
         monkeypatch.setattr(
             workspace_file_copy.shutil,
@@ -343,43 +358,28 @@ def test_copy_workspace_file_linux_unsupported_reflink(
         )
         is allow_byte_copy
     )
+    assert reflink_files[source].closed
+    assert reflink_files[destination].closed
     if allow_byte_copy:
         assert destination.read_bytes() == source.read_bytes()
     else:
         assert not destination.exists()
-    for descriptor in file_descriptors:
-        with pytest.raises(OSError, match=rf"\[Errno {errno.EBADF}\]") as error:
-            os.fstat(descriptor)
-        assert error.value.errno == errno.EBADF
 
 
 @pytest.mark.parametrize("code", [errno.EACCES, errno.ENOSPC, errno.EIO])
 @pytest.mark.parametrize("allow_byte_copy", [False, True])
 def test_copy_workspace_file_linux_reflink_failure_closes_files(
-    monkeypatch, copy_paths, code, allow_byte_copy
+    copy_paths, code, reflink_files, allow_byte_copy
 ):
-    fcntl = pytest.importorskip("fcntl")
     source, destination = copy_paths
-    file_descriptors = []
-
-    def ioctl(dst_fd, _request, src_fd):
-        file_descriptors.extend((src_fd, dst_fd))
-        os.write(dst_fd, b"partial")
-        raise OSError(code, "Cannot clone source")
-
-    monkeypatch.setattr(workspace_file_copy.sys, "platform", "linux")
-    monkeypatch.setattr(fcntl, "FICLONE", 123456, raising=False)
-    monkeypatch.setattr(fcntl, "ioctl", ioctl)
     with pytest.raises(OSError, match="Cannot clone source") as error:
         workspace_file_copy.copy_workspace_file(
             source, destination, allow_byte_copy=allow_byte_copy
         )
     assert error.value.errno == code
     assert not destination.exists()
-    for descriptor in file_descriptors:
-        with pytest.raises(OSError, match=rf"\[Errno {errno.EBADF}\]") as error:
-            os.fstat(descriptor)
-        assert error.value.errno == errno.EBADF
+    assert reflink_files[source].closed
+    assert reflink_files[destination].closed
 
 
 @pytest.mark.parametrize("code", [errno.ENOENT, errno.EACCES])

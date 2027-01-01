@@ -40,6 +40,7 @@ class _WorkspaceDirtyEvent:
     uid: str | None = None
     data: bool = False
     state: bool = False
+    display: bool = False
     added: bool = False
     removed: str | None = None
     structure: str | None = None
@@ -302,8 +303,6 @@ class _WorkspaceScriptState:
 class _WorkspaceStateSnapshot(typing.TypedDict):
     path: pathlib.Path | None
     document_id: str
-    link_id: str
-    node_uid_counter: int
     structure_modified: bool
     dirty_added: frozenset[str]
     dirty_data: frozenset[str]
@@ -333,7 +332,6 @@ class _ManagerWorkspaceState:
     def __init__(self) -> None:
         self.path: pathlib.Path | None = None
         self.document_id: str = uuid.uuid4().hex
-        self.link_id: str = uuid.uuid4().hex
         self.loading_depth: int = 0
         self.saving_depth: int = 0
         self.structure_modified: bool = False
@@ -349,6 +347,7 @@ class _ManagerWorkspaceState:
         self.acquisition_context: dict[str, typing.Any] = {}
         self.metadata_editor_layout: dict[str, typing.Any] = {}
         self.dirty_generation: int = 0
+        self.binding_generation = 0
         self.dirty_events: list[_WorkspaceDirtyEvent] = []
         self.save_in_progress: bool = False
         self.schema_version: int = _current_workspace_schema_version()
@@ -414,8 +413,24 @@ class _ManagerWorkspaceState:
             dirty_changed = True
         return dirty_changed
 
+    @property
+    def display_only(self) -> bool:
+        # Layout events can include editor settings. The saver compares them
+        # with the committed layout before accepting a display edit.
+        return bool(self.dirty_events) and all(
+            event.display or event.layout for event in self.dirty_events
+        )
+
     def mark_dirty(self, event: _WorkspaceDirtyEvent) -> bool:
         dirty_changed = self.apply_dirty_event(event)
+        if (
+            not dirty_changed
+            and event.state
+            and not event.display
+            and self.display_only
+        ):
+            # A note or other state change broadens an earlier window event.
+            dirty_changed = True
         if dirty_changed or (
             self.save_in_progress
             and (
@@ -479,12 +494,10 @@ class _ManagerWorkspaceState:
         finally:
             self.loading_depth -= 1
 
-    def snapshot(self, *, node_uid_counter: int) -> _WorkspaceStateSnapshot:
+    def snapshot(self) -> _WorkspaceStateSnapshot:
         return {
             "path": self.path,
             "document_id": self.document_id,
-            "link_id": self.link_id,
-            "node_uid_counter": node_uid_counter,
             "structure_modified": self.structure_modified,
             "dirty_added": frozenset(self.dirty_added),
             "dirty_data": frozenset(self.dirty_data),
@@ -511,7 +524,6 @@ class _ManagerWorkspaceState:
     def restore(self, snapshot: _WorkspaceStateSnapshot) -> set[str]:
         self.path = snapshot["path"]
         self.document_id = snapshot["document_id"]
-        self.link_id = snapshot["link_id"]
         self.structure_modified = snapshot["structure_modified"]
         self.dirty_added = set(snapshot["dirty_added"])
         self.dirty_data = set(snapshot["dirty_data"])

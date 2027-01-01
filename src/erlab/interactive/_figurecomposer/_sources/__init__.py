@@ -17,7 +17,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
-    from erlab.interactive._code_trust._core import CodeTrustEntry
+    from erlab._code_trust import CodeTrustEntry
     from erlab.interactive._figurecomposer._model._state import FigureOperationState
 
 
@@ -180,7 +180,7 @@ def _array_value(payload: ArraySourcePayload) -> xr.DataArray | None:
 def _fit_trust_entries(
     payload: FigureFitSourceSnapshot, alias: str, location_prefix: str
 ) -> tuple[CodeTrustEntry, ...]:
-    from erlab.interactive._fit_code_trust import lmfit_result_code_entry
+    from erlab._provenance._fit_code_trust import lmfit_result_code_entry
 
     entry = lmfit_result_code_entry(
         payload.blob,

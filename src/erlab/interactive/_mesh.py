@@ -1,6 +1,7 @@
 __all__ = ["meshtool"]
 
 import contextlib
+import dataclasses
 import enum
 import importlib.resources
 import os
@@ -17,11 +18,47 @@ import xarray as xr
 from qtpy import QtCore, QtWidgets
 
 import erlab
-from erlab.interactive.imagetool._provenance._operations import RemoveMeshOperation
+from erlab._provenance._calculation import CompletedCalculation
+from erlab._provenance._checkpoint import checkpoint_data
+from erlab._provenance._model import ToolProvenanceSpec, script
+from erlab._provenance._operations import RemoveMeshOperation, TransposeOperation
+
+if typing.TYPE_CHECKING:
+    from erlab._provenance._calculation import CalculationResult
+    from erlab._provenance._records import Application
+
+
+@dataclasses.dataclass(frozen=True)
+class _MeshResult:
+    """One accepted calculation and the plots produced with it."""
+
+    operation: RemoveMeshOperation
+    corrected: xr.DataArray
+    mesh: xr.DataArray
+    shift: xr.DataArray | None
+    log_magnitude_corr: npt.NDArray
+    mask: npt.NDArray
+
+    @classmethod
+    def from_calculation(
+        cls,
+        operation: RemoveMeshOperation,
+        result: "CalculationResult",
+    ) -> typing.Self:
+        shift, _, corrected_fft, mask = result.auxiliary
+        return cls(
+            operation,
+            result.data,
+            result.secondary[0],
+            shift,
+            corrected_fft,
+            mask,
+        )
 
 
 class MeshTool(erlab.interactive.utils.ToolWindow):
     tool_name = "meshtool"
+    _COPY_GRAPH_PREVIEW: typing.ClassVar[bool] = True
     COPY_PROVENANCE: typing.ClassVar = (
         erlab.interactive.utils.ToolScriptProvenanceDefinition(
             start_label="Start from current meshtool input data",
@@ -33,20 +70,18 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
     class Output(enum.StrEnum):
         CORRECTED = "meshtool.corrected_output"
-        MESH = "meshtool.mesh_output"
+        MESH = RemoveMeshOperation.secondary_id
 
     IMAGE_TOOL_OUTPUTS: typing.ClassVar = {
         Output.CORRECTED: erlab.interactive.utils.ToolImageOutputDefinition(
             data_method="_corrected_output",
-            provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
-                start_label="Start from current meshtool input data",
-                operations_method="_corrected_provenance",
-                active_name="corrected",
-                seed_code_method="_provenance_seed_code",
-            ),
+            provenance=COPY_PROVENANCE,
+            result_key="corrected",
         ),
         Output.MESH: erlab.interactive.utils.ToolImageOutputDefinition(
             data_method="_mesh_output",
+            result_key="mesh",
+            additional_result=True,
             provenance=erlab.interactive.utils.ToolScriptProvenanceDefinition(
                 start_label="Start from current meshtool input data",
                 operations_method="_mesh_provenance",
@@ -129,7 +164,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._data
+        return self._data_view(self._data)
 
     @property
     def info_text(self) -> str:
@@ -186,13 +221,16 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
             self,
         )
 
-        self._data = data
-        self._corrected: xr.DataArray | None = None
-        self._mesh: xr.DataArray | None = None
+        self._data = checkpoint_data(data)
+        self._result: _MeshResult | None = None
+        self._update_output_controls()
         self._itool_corr: QtWidgets.QWidget | None = None
         self._itool_mesh: QtWidgets.QWidget | None = None
 
         graphics_layout = typing.cast("pg.GraphicsLayoutWidget", self.graphics_layout)
+        # Saving a hidden tool can leave plot resizes pending. Dispose of the
+        # plots while their view is still alive, before Qt deletes child widgets.
+        self.destroyed.connect(graphics_layout.scene().clear)
         graphics_layout.setContentsMargins(0, 0, 0, 0)
         graphics_layout.ci.setSpacing(0)
 
@@ -336,6 +374,8 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
         self.undo_edge_correction_check.toggled.connect(self.set_data_beforecalc)
         self.undo_edge_correction_check.toggled.connect(self._emit_info_changed)
+        self.n_pad_spin.setKeyboardTracking(False)
+        self.n_pad_spin.valueChanged.connect(self._update_input_fft)
         self.n_pad_spin.valueChanged.connect(self._emit_info_changed)
         self.roi_hw_spin.valueChanged.connect(self._emit_info_changed)
         self.k_spin.valueChanged.connect(self._emit_info_changed)
@@ -361,16 +401,25 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
         if self.undo_edge_correction_check.isChecked():
             _, reduced = erlab.analysis.mesh.auto_correct_curvature(reduced)
 
-        image = reduced.fillna(0).values
-        image = erlab.analysis.mesh.pad_and_taper(image, self.tool_status.n_pad)
+        return reduced, self._padded_fft(reduced, self.n_pad_spin.value())
 
-        log_magnitude = np.log(
-            np.abs(scipy.fft.fftshift(scipy.fft.fft2(image))).clip(min=1e-15)
-        )
-        return reduced, log_magnitude
+    @staticmethod
+    def _padded_fft(reduced: xr.DataArray, n_pad: int) -> npt.NDArray:
+        image = erlab.analysis.mesh.pad_and_taper(reduced.fillna(0).values, n_pad)
+        return np.log(np.abs(scipy.fft.fftshift(scipy.fft.fft2(image))).clip(min=1e-15))
 
+    @QtCore.Slot(int)
+    def _update_input_fft(self, n_pad: int) -> None:
+        # Reuse the displayed cut, including any curvature correction. A
+        # deferred window will compute its first FFT when shown.
+        if (cut := self.main_image.data_array) is not None:
+            self.main_fft_image.setImage(
+                erlab.analysis.mesh.unpad(self._padded_fft(cut.T, n_pad), n_pad)
+            )
+
+    # Keep initial keyword-only so toggled(bool) cannot reset the result images.
     @QtCore.Slot()
-    def set_data_beforecalc(self, initial: bool = False) -> None:
+    def set_data_beforecalc(self, *, initial: bool = False) -> None:
         self._discard_restore_work(self._restore_initial_preview)
         reduced, log_magnitude = self.get_reduced()
         n_pad: int = self.tool_status.n_pad
@@ -390,6 +439,8 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
     def _restore_initial_preview(self) -> None:
         self.set_data_beforecalc(initial=True)
+        if self._result is not None:
+            self._show_result(self._result)
         self._update_target_pos()
 
     @QtCore.Slot()
@@ -460,7 +511,9 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
     def reduce_to_cut(darr: xr.DataArray) -> xr.DataArray:
         core_dims = ("alpha", "eV")
         other_dims = tuple(dim for dim in darr.dims if dim not in core_dims)
-        return darr.mean(other_dims).transpose(*core_dims)
+        if other_dims:
+            darr = darr.mean(other_dims)
+        return darr.transpose(*core_dims)
 
     @QtCore.Slot()
     def auto_find_peaks(self) -> None:
@@ -490,57 +543,171 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
             self.p1_spin1.setValue(int(peaks[2, 1]))
         self._write_state()
 
+    @property
+    def _corrected(self) -> xr.DataArray | None:
+        return None if self._result is None else self._result.corrected
+
+    @property
+    def _mesh(self) -> xr.DataArray | None:
+        return None if self._result is None else self._result.mesh
+
+    def _update_output_controls(self) -> None:
+        ready = self._result is not None
+        tip = (
+            "Uses the last result. Select Go! to apply changed settings."
+            if ready
+            else "Select Go! to remove the mesh first."
+        )
+        for button in (self.itool_corr_btn, self.itool_mesh_btn, self.save_mesh_btn):
+            button.setEnabled(ready)
+            button.setToolTip(tip)
+        self.copy_btn.setToolTip(
+            tip if ready else "Copy code for the current settings."
+        )
+
     @QtCore.Slot()
     def update(self) -> None:
-        self._discard_restore_work(self._restore_initial_preview)
+        self._flush_restore_work(self._restore_initial_preview)
         with erlab.interactive.utils.wait_dialog(self, "Removing mesh..."):
-            (
-                self._corrected,
-                self._mesh,
-                shift,
-                log_magnitude,
-                log_magnitude_corr,
-                _,
-                mask,
-            ) = erlab.analysis.mesh.remove_mesh(
-                self._data, **self.get_params_dict(), full_output=True
-            )  # type: ignore[misc]
-            self.main_fft_image.setImage(log_magnitude)
-            self.mask_fft_image.setImage(mask)
+            operation = RemoveMeshOperation(**self.get_params_dict())
+            if (owner := self._calculation_node) is not None:
+                owner.graph.apply_tool(owner.uid, operation)
+                return
+            completed = CompletedCalculation(self._data, operation)
+            view = completed.view()
+            result = _MeshResult.from_calculation(operation, view)
+            with self._standalone_calculation():
+                self._show_result(result)
+                self.main_fft_image.setImage(view.auxiliary[1])
+                self._result = result
+                self._completed_calculation = completed
+                self._update_output_controls()
 
-            # Plot corrected and mesh
-            corrected = self.reduce_to_cut(self._corrected).compute()
-            mesh = self._mesh.copy()
-            if self.undo_edge_correction_check.isChecked():
-                # Corrected and mesh plots should display shifted data to match FFTs
-                corrected = erlab.analysis.transform.shift(
-                    corrected,
-                    typing.cast("xr.DataArray", shift),
-                    "eV",
-                    shift_coords=False,
-                    order=1,
-                    cval=0.0,
-                )
-                mesh = erlab.analysis.transform.shift(
-                    mesh,
-                    typing.cast("xr.DataArray", shift),
-                    "eV",
-                    shift_coords=False,
-                    order=1,
-                    cval=0.0,
-                )
-            self.corr_image.setDataArray(corrected.T, update_labels=False)
-            self.mesh_image.setDataArray(mesh.T, update_labels=False)
-            self.corr_fft_image.setImage(log_magnitude_corr)
-        self._notify_data_changed()
+    def _show_result(self, result: _MeshResult) -> None:
+        corrected = self.reduce_to_cut(result.corrected).compute()
+        mesh = result.mesh
+        if result.shift is not None:
+            # The previews follow the shifted FFT grid. The outputs keep the
+            # original coordinates, even if the controls change before opening.
+            corrected = erlab.analysis.transform.shift(
+                corrected, result.shift, "eV", shift_coords=False, order=1, cval=0.0
+            )
+            mesh = erlab.analysis.transform.shift(
+                mesh, result.shift, "eV", shift_coords=False, order=1, cval=0.0
+            )
+        self.corr_image.setDataArray(corrected.T, update_labels=False)
+        self.mesh_image.setDataArray(mesh.T, update_labels=False)
+        self.corr_fft_image.setImage(result.log_magnitude_corr)
+        self.mask_fft_image.setImage(result.mask)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+    def _persistence_data_items(self) -> Mapping[str, xr.DataArray]:
+        items = dict(super()._persistence_data_items())
+        if (result := self._result) is not None:
+            items.update(
+                corrected_fft=xr.DataArray(result.log_magnitude_corr),
+                mask=xr.DataArray(result.mask),
+            )
+            if result.shift is not None:
+                items["shift"] = result.shift
+        return items
+
+    def _append_persistence_payload(self, ds: xr.Dataset) -> xr.Dataset:
+        if not self._saving_graph_inputs and (result := self._result) is not None:
+            ds.attrs["mesh_operation"] = result.operation.model_dump_json()
+        return ds
+
+    def _restore_persistence_data_items(
+        self, data_items: Mapping[str, xr.DataArray], ds: xr.Dataset
+    ) -> None:
+        if "mesh_operation" in ds.attrs:
+            if self._result is not None:
+                raise ValueError("Duplicate mesh settings in workspace")
+            self._restore_result(
+                RemoveMeshOperation.model_validate_json(ds.attrs["mesh_operation"]),
+                data_items,
+            )
+
+    def _restore_graph_calculation(
+        self, application: "Application", data_items: Mapping[str, xr.DataArray]
+    ) -> None:
+        if not isinstance(application.operation, RemoveMeshOperation):
+            raise TypeError("Missing recorded mesh operation")
+        self._restore_result(application.operation, data_items)
+
+    def _restore_result(
+        self,
+        operation: RemoveMeshOperation,
+        data_items: Mapping[str, xr.DataArray],
+    ) -> None:
+        self._completed_calculation = None
+        self._result = _MeshResult(
+            operation,
+            data_items["corrected"],
+            data_items["mesh"],
+            data_items.get("shift"),
+            data_items["corrected_fft"].values,
+            data_items["mask"].values,
+        )
+        self._update_output_controls()
+        self._run_or_defer_restore_work(self._restore_initial_preview, run_on_show=True)
+
+    def _can_recalculate(self) -> bool:
+        # Mesh removal starts only when the user runs it with confirmed settings.
+        return False
+
+    def _initial_calculation(self):
+        if self._result is None:
+            return ()
+        if self._completed_calculation is not None:
+            return self._completed_calculation
+        return (self._result.operation,)
+
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._data = inputs["data"]
+        self.__dict__.pop("_data_averaged", None)
+
+    def _prepare_graph_view(self, calculation):
         status = self.tool_status
-        new_data = inputs["data"]
+        result = calculation.result
+        prepared = None
+        if result is not None:
+            prepared = _MeshResult.from_calculation(
+                calculation.application.operation,
+                result,
+            )
 
-        self._data = new_data
-        self._corrected = None
-        self._mesh = None
+        def draw():
+            if prepared is None:
+                self._install_scan(calculation.inputs["data"], status, None)
+                self._reset_history_stack()
+            else:
+                self._result = prepared
+                self._update_output_controls()
+                self._show_result(prepared)
+                self.main_fft_image.setImage(result.auxiliary[1])
+
+        return draw
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        status = self.tool_status
+        if self._source_refreshing:
+            previous, result = self._data, self._result
+
+            def restore() -> None:
+                self._install_scan(previous, status, result)
+
+            self._retain_before_input_change(status, restore)
+        self._install_scan(inputs["data"], status, None)
+        self._notify_data_changed()
+        self._reset_history_stack()
+
+    def _install_scan(
+        self, data: xr.DataArray, status: StateModel, result: _MeshResult | None
+    ) -> None:
+        self._data = data
+        self._completed_calculation = None
+        self._result = result
+        self._update_output_controls()
         self.__dict__.pop("_data_averaged", None)
 
         max_alpha = self._data.alpha.size - 1
@@ -555,10 +722,7 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
 
         with self._history_suppressed():
             self.tool_status = status
-            self.set_data_beforecalc(initial=True)
-            self._update_target_pos()
-            self._notify_data_changed()
-        self._reset_history_stack()
+            self._restore_initial_preview()
 
     def validate_update_inputs(
         self, inputs: Mapping[str, xr.DataArray]
@@ -571,32 +735,51 @@ class MeshTool(erlab.interactive.utils.ToolWindow):
     @QtCore.Slot()
     def _corr_itool(self) -> None:
         if self._corrected is not None:  # pragma: no branch
-            tool = self._launch_output_imagetool(
-                self._corrected,
-                output_id=self.Output.CORRECTED,
-            )
+            tool = self._launch_output_imagetool(output_id=self.Output.CORRECTED)
             if tool is not None:
                 self._itool_corr = tool
 
     @QtCore.Slot()
     def _mesh_itool(self) -> None:
         if self._mesh is not None:  # pragma: no branch
-            tool = self._launch_output_imagetool(
-                self._mesh,
-                output_id=self.Output.MESH,
-            )
+            tool = self._launch_output_imagetool(output_id=self.Output.MESH)
             if tool is not None:
                 self._itool_mesh = tool
+
+    def detached_output_imagetool_provenance(
+        self, data: xr.DataArray, *, source: QtCore.QObject | None = None
+    ) -> ToolProvenanceSpec | None:
+        # The plot menu opens the displayed cut. Keep a snapshot for FFTs,
+        # placeholders, shifted images and averages.
+        if source is self.main_image:
+            if self._data.ndim != 2 or self.undo_edge_correction_check.isChecked():
+                return None
+            return script(
+                TransposeOperation(dims=data.dims),
+                start_label="Start from current meshtool input data",
+                seed_code=self._provenance_seed_code(primary_input=self.primary_input),
+                active_name="original",
+                script_inputs=self.script_inputs,
+            )
+        if self._result is None or self._result.shift is not None:
+            return None
+        if source is self.mesh_image:
+            return self.output_imagetool_provenance(self.Output.MESH, data)
+        if source is self.corr_image and self._result.corrected.ndim == 2:
+            spec = self.current_provenance_spec()
+            if spec is not None and data.dims != self._result.corrected.dims:
+                return spec.append_operations(TransposeOperation(dims=data.dims))
+            return spec
+        return None
 
     def _mesh_provenance_operation(
         self,
         *,
         output: typing.Literal["corrected", "mesh"],
     ) -> RemoveMeshOperation:
-        return RemoveMeshOperation(
-            **self.get_params_dict(),
-            output=output,
-        )
+        if self._result is not None:
+            return self._result.operation.model_copy(update={"output": output})
+        return RemoveMeshOperation(**self.get_params_dict(), output=output)
 
     def _provenance_seed_code(
         self,

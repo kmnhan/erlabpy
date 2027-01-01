@@ -5,27 +5,25 @@ from __future__ import annotations
 import ast
 import dataclasses
 import typing
-import weakref
 
 from qtpy import QtCore, QtWidgets
 
 import erlab
 import erlab.interactive.utils
-from erlab.interactive.imagetool import _kspace_conversion, dialogs
-from erlab.interactive.imagetool._provenance._operations import (
+from erlab._provenance._model import operation_block_ref
+from erlab._provenance._operations import (
     ConcatOperation,
-    DivideByCoordOperation,
-    GaussianFilterOperation,
-    NormalizeOperation,
+    PythonOperation,
     ScriptCodeOperation,
-    SortByOperation,
 )
+from erlab._provenance._records import DisplayFilter
+from erlab.interactive.imagetool import _kspace_ui, dialogs
 from erlab.interactive.imagetool.manager._dialogs import _ConcatDialog
 
 if typing.TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from erlab.interactive.imagetool._provenance._model import (
+    from erlab._provenance._model import (
         ToolProvenanceOperation,
         ToolProvenanceSpec,
         _ProvenanceStepRef,
@@ -49,38 +47,43 @@ class _OperationEditorContractState:
     supports_restore: bool
     grouped: bool
     overrides_group_matcher: bool
+    group_kind: str | None = None
 
 
-_NATIVE_TERMINAL_CURRENT_DATA_EDITORS: tuple[
-    tuple[
-        type[dialogs._DataManipulationDialog],
-        type[ToolProvenanceOperation],
-    ],
-    ...,
-] = (
-    (
-        dialogs.NormalizeDialog,
-        NormalizeOperation,
-    ),
-    (
-        dialogs.GaussianFilterDialog,
-        GaussianFilterOperation,
-    ),
-    (
-        dialogs.DivideByCoordDialog,
-        DivideByCoordOperation,
-    ),
-    (
-        dialogs.SortByDialog,
-        SortByOperation,
-    ),
-)
+def _step_code(operation: ToolProvenanceOperation) -> str:
+    """Use the step's own public names, independent of tree order or placement."""
+    if isinstance(operation, PythonOperation):
+        return operation.editable_code()
+    slots = {slot: slot for slot in operation.input_slots()}
+    try:
+        return operation.replay_code("data", output_name=None, bound_inputs=slots)
+    except NotImplementedError:
+        return operation.replay_code("data", output_name="result", bound_inputs=slots)
+
+
+def _edited_step_operation(
+    operation: ToolProvenanceOperation, code: str
+) -> ToolProvenanceOperation:
+    from erlab._provenance._model import operation_from_expression
+
+    body = ast.parse(code).body
+    slots = operation.input_slots()
+    match body:
+        case [ast.Expr(value=value)] | [
+            ast.Assign(targets=[ast.Name(id="result")], value=value)
+        ]:
+            native = operation_from_expression(value, slots=slots)
+        case _:
+            native = None
+    if native is not None and native.input_slots() == slots:
+        return native
+    return PythonOperation(code=code, slots=slots)
 
 
 class _ScriptCodeEditDialog(QtWidgets.QDialog):
     def __init__(
         self,
-        operation: ScriptCodeOperation,
+        operation: ToolProvenanceOperation,
         parent: QtWidgets.QWidget,
     ) -> None:
         super().__init__(parent)
@@ -89,9 +92,22 @@ class _ScriptCodeEditDialog(QtWidgets.QDialog):
         self.setModal(True)
         layout = QtWidgets.QVBoxLayout(self)
 
+        if isinstance(operation, ScriptCodeOperation):
+            code = operation.code or ""
+        else:
+            code = _step_code(operation)
+            names = ", ".join(("data", *operation.input_slots()))
+            label = QtWidgets.QLabel(
+                f"Use {names} as input. Enter an expression or assign the "
+                "output to result.",
+                self,
+            )
+            label.setWordWrap(True)
+            layout.addWidget(label)
         self.code_edit = erlab.interactive.utils.PythonCodeEditor(self)
         self.code_edit.setObjectName("managerProvenanceScriptCodeEditor")
-        self.code_edit.setPlainText(operation.code or "")
+        self.code_edit.setPlainText(code)
+        self.original = self.code_edit.toPlainText()
         self.code_edit.setPlaceholderText("# Write Python code here")
         self.code_edit.setMinimumHeight(260)
         self.code_edit.setLineWrapMode(QtWidgets.QTextEdit.LineWrapMode.NoWrap)
@@ -145,10 +161,13 @@ class _ConcatOperationEditDialog(_ConcatDialog):
         self.setObjectName("managerProvenanceConcatEditDialog")
         self.setWindowTitle("Edit Concatenate")
         self._dim_line.setText(operation.dim)
-        self._coords_combo.setCurrentText(operation.coords)
-        self._compat_combo.setCurrentText(operation.compat)
-        self._join_combo.setCurrentText(operation.join)
-        self._combine_attrs_combo.setCurrentText(operation.combine_attrs)
+        kwargs = operation.kwargs
+        for name, combo in self._concat_options.items():
+            if name in kwargs:
+                combo.setCurrentText(kwargs[name])
+            else:
+                combo.setPlaceholderText("xarray default")
+                combo.setCurrentIndex(-1)
         for widget in (
             self._result_combo,
             self._replace_target_combo,
@@ -204,16 +223,6 @@ def _dialog_declares_operation_type(
     return any(
         issubclass(operation_type, declared_type)
         for declared_type in dialog_cls.operation_types
-    )
-
-
-def _operation_matches_dialog(
-    operation: ToolProvenanceOperation,
-    dialog_cls: type[dialogs._DataManipulationDialog],
-) -> bool:
-    return any(
-        isinstance(operation, operation_type)
-        for operation_type in dialog_cls.operation_types
     )
 
 
@@ -275,23 +284,6 @@ def _standalone_editor_dialog_classes_for_operation_type(
     return tuple(matches)
 
 
-def _grouped_editor_dialog_classes_for_operation_type(
-    operation_type: type[ToolProvenanceOperation],
-) -> tuple[type[dialogs.DataTransformDialog], ...]:
-    matches: list[type[dialogs.DataTransformDialog]] = []
-    for dialog_base_cls in _iter_imagetool_dialog_classes(dialogs.DataTransformDialog):
-        dialog_cls = typing.cast("type[dialogs.DataTransformDialog]", dialog_base_cls)
-        if not _dialog_declares_operation_type(dialog_cls, operation_type):
-            continue
-        if not _dialog_supports_transform_restore(dialog_cls):
-            continue
-        if _dialog_is_group_editor(
-            dialog_cls
-        ) and _dialog_overrides_operation_group_for_edit(dialog_cls):
-            matches.append(dialog_cls)
-    return tuple(matches)
-
-
 def _standalone_editor_dialog_class_for_operation_type(
     operation_type: type[ToolProvenanceOperation],
 ) -> type[dialogs._DataManipulationDialog] | None:
@@ -316,6 +308,7 @@ def _operation_editor_contract_states() -> tuple[_OperationEditorContractState, 
                 kind="transform",
                 supports_restore=_dialog_supports_transform_restore(dialog_cls),
                 grouped=_dialog_is_group_editor(dialog_cls),
+                group_kind=dialog_cls.operation_group_kind,
                 overrides_group_matcher=(
                     _dialog_overrides_operation_group_for_edit(dialog_cls)
                 ),
@@ -336,61 +329,36 @@ def _operation_editor_contract_states() -> tuple[_OperationEditorContractState, 
     return tuple(states)
 
 
-def _operation_editor_contract_fingerprint(
-    states: tuple[_OperationEditorContractState, ...],
-) -> tuple[tuple[object, ...], ...]:
-    return tuple(
-        (
-            weakref.ref(state.dialog_cls),
-            state.dialog_cls.__module__,
-            state.dialog_cls.__name__,
-            state.dialog_cls.__qualname__,
-            tuple(
-                (
-                    weakref.ref(operation_type),
-                    operation_type.__module__,
-                    operation_type.__name__,
-                    operation_type.__qualname__,
-                )
-                for operation_type in state.operation_types
-            ),
-            state.kind,
-            state.supports_restore,
-            state.grouped,
-            state.overrides_group_matcher,
-        )
-        for state in states
+def _operation_editor_contract_errors() -> list[str]:
+    """Check both published calculations and registered dialogs outside the UI path."""
+    from erlab._provenance._model import (
+        _OPERATION_TYPES,
+        ToolProvenanceOperation,
+        _ensure_operation_catalog_loaded,
     )
 
-
-# Keep only weak class identities so runtime dialog classes remain collectible.
-_operation_editor_contract_cache: (
-    tuple[tuple[tuple[object, ...], ...], tuple[str, ...]] | None
-) = None
-
-
-def _operation_editor_contract_errors() -> list[str]:
-    global _operation_editor_contract_cache
-
+    _ensure_operation_catalog_loaded()
     states = _operation_editor_contract_states()
-    fingerprint = _operation_editor_contract_fingerprint(states)
-    cached = _operation_editor_contract_cache
-    if cached is None or cached[0] != fingerprint:
-        errors = tuple(_compute_operation_editor_contract_errors(states))
-        _operation_editor_contract_cache = (fingerprint, errors)
-    else:
-        errors = cached[1]
-    return list(errors)
-
-
-def _compute_operation_editor_contract_errors(
-    states: tuple[_OperationEditorContractState, ...],
-) -> list[str]:
-    operation_types = {
-        operation_type for state in states for operation_type in state.operation_types
+    declared = {kind for state in states for kind in state.operation_types}
+    published = {
+        kind
+        for kind in _OPERATION_TYPES.values()
+        if kind.history_output_name is not None
     }
+    operation_types = published | declared
 
     errors: list[str] = []
+    group_editors: dict[str, str] = {}
+    for state in states:
+        if state.group_kind is None or not state.supports_restore:
+            continue
+        name = state.dialog_cls.__name__
+        if state.group_kind in group_editors:
+            errors.append(
+                f"Multiple editors for group {state.group_kind!r}: "
+                f"{group_editors[state.group_kind]}, {name}"
+            )
+        group_editors[state.group_kind] = name
     for operation_type in sorted(operation_types, key=lambda cls: cls.__name__):
         matching = [
             state
@@ -438,7 +406,21 @@ def _compute_operation_editor_contract_errors(
             "grouped editor but does not override operation_group_for_edit"
             for dialog_cls in broken_grouped
         )
-        if not standalone and not grouped and not broken_grouped:
+        if standalone or grouped or broken_grouped:
+            continue
+        # Fail an incomplete dialog declaration even when the calculation
+        # could use the general code editor instead.
+        if operation_type in declared or not any(
+            getattr(operation_type, method)
+            is not getattr(ToolProvenanceOperation, method)
+            for method in (
+                "expression_code",
+                "expression_code_with_inputs",
+                "statement_code",
+                "statement_code_with_inputs",
+                "_statement_replay_code_with_inputs",
+            )
+        ):
             errors.append(f"{operation_type.__name__} has no provenance editor")
     return errors
 
@@ -454,7 +436,8 @@ def _validate_operation_editor_contract() -> None:
 def _dialog_class_for_operation(
     operation: ToolProvenanceOperation,
 ) -> type[dialogs._DataManipulationDialog] | None:
-    _validate_operation_editor_contract()
+    if isinstance(operation, DisplayFilter):
+        operation = operation.operation
     return _standalone_editor_dialog_class_for_operation_type(type(operation))
 
 
@@ -462,70 +445,43 @@ def _dialog_match_for_operation_ref(
     spec: ToolProvenanceSpec,
     ref: _ProvenanceStepRef,
 ) -> _OperationDialogMatch | None:
-    _validate_operation_editor_contract()
     operation = spec._operation_for_ref(ref)
     if operation is None or ref.operation_index is None:
         return None
-    operations = spec.operations
-    if not operations:
-        return None
+    marker = operation.group
+    if marker is None:
+        standalone = _dialog_class_for_operation(operation)
+        if standalone is None:
+            return None
+        return _OperationDialogMatch(
+            standalone, ref.operation_index, ref.operation_index + 1
+        )
 
+    # An assignment can also belong to a conversion. Give the group editor
+    # only the ordered members of this block. It can reject the calculation,
+    # but cannot extend it to adjacent steps or select a subset.
+    block = operation_block_ref(spec.operations, ref)
+    if block is None:
+        return None
+    members = spec.operations[block.start : block.stop]
     for dialog_base_cls in _iter_imagetool_dialog_classes(dialogs.DataTransformDialog):
         dialog_cls = typing.cast("type[dialogs.DataTransformDialog]", dialog_base_cls)
-        if not _operation_matches_dialog(operation, dialog_cls):
+        if (
+            dialog_cls.operation_group_kind != marker.kind
+            or not _dialog_supports_transform_restore(dialog_cls)
+        ):
             continue
-        if not _dialog_supports_transform_restore(dialog_cls):
-            continue
-        group_kind = dialog_cls.operation_group_kind
-        if group_kind is not None:
-            marker = operation.group
-            if marker is None or marker.kind != group_kind:
-                continue
-            group = dialog_cls.operation_group_for_edit(operations, ref.operation_index)
-            if group is not None:
-                return _OperationDialogMatch(
-                    dialog_cls,
-                    group[0],
-                    group[1],
-                    marker.focus,
-                )
-            continue
-        group = dialog_cls.operation_group_for_edit(operations, ref.operation_index)
-        if group is not None:
-            return _OperationDialogMatch(dialog_cls, group[0], group[1])
-        if dialog_cls.grouped_operation_only:
-            continue
-        return _OperationDialogMatch(
-            dialog_cls,
-            ref.operation_index,
-            ref.operation_index + 1,
+        accepted = dialog_cls.operation_group_for_edit(
+            members, ref.operation_index - block.start
         )
-
-    for dialog_base_cls in _iter_imagetool_dialog_classes(dialogs.DataFilterDialog):
-        dialog_cls = typing.cast("type[dialogs.DataFilterDialog]", dialog_base_cls)
-        if not _operation_matches_dialog(operation, dialog_cls):
-            continue
-        if not _dialog_supports_filter_restore(dialog_cls):
-            continue
-        return _OperationDialogMatch(
-            dialog_cls,
-            ref.operation_index,
-            ref.operation_index + 1,
-        )
+        if accepted == (0, len(members)):
+            return _OperationDialogMatch(
+                dialog_cls, block.start, block.stop, marker.focus
+            )
     return None
-
-
-def _editable_group_range_for_ref(
-    spec: ToolProvenanceSpec,
-    ref: _ProvenanceStepRef,
-) -> tuple[int, int] | None:
-    match = _dialog_match_for_operation_ref(spec, ref)
-    if match is None or match.stop - match.start <= 1:
-        return None
-    return match.start, match.stop
 
 
 def _uneditable_operation_reason(
     operation: ToolProvenanceOperation,
 ) -> str | None:
-    return _kspace_conversion.incomplete_kspace_conversion_edit_reason(operation)
+    return _kspace_ui.incomplete_kspace_conversion_edit_reason(operation)

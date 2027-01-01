@@ -22,17 +22,26 @@ if typing.TYPE_CHECKING:
 SOURCE_MANIFEST_ATTR = "figure_composer_source_manifest"
 
 
+def workspace_figure_recipe(
+    attrs: Mapping[str, typing.Any],
+) -> FigureRecipeState | None:
+    """Read figure source metadata without constructing a tool or loading arrays."""
+    if attrs.get("tool_cls_qualname") != (
+        "erlab.interactive._figurecomposer._tool:FigureComposerTool"
+    ):
+        return None
+    return FigureRecipeState.model_validate_json(attrs["tool_state"])
+
+
 def embedded_workspace_sources(
     attrs: Mapping[str, typing.Any],
 ) -> dict[str, FigureSourceState]:
     """Find captured array inputs that still have an embedded workspace payload."""
-    if attrs.get("tool_cls_qualname") != (
-        "erlab.interactive._figurecomposer._tool:FigureComposerTool"
-    ):
-        return {}
     tool_cls = erlab.interactive.utils.ToolWindow
     try:
-        recipe = FigureRecipeState.model_validate_json(attrs["tool_state"])
+        recipe = workspace_figure_recipe(attrs)
+        if recipe is None:
+            return {}
         references = tool_cls._saved_tool_data_references_from_metadata(attrs)
     except (KeyError, TypeError, ValueError):
         return {}

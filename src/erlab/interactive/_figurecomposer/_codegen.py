@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import typing
 
+from erlab._provenance._model import parse_tool_provenance_spec
+from erlab._provenance._operations import ModelFitOperation
 from erlab.interactive._figurecomposer._code import _selection_code, _setup_code
 from erlab.interactive._figurecomposer._defaults import (
     _style_code_lines,
@@ -65,6 +67,9 @@ def generated_code(
             continue
         if import_line not in required_imports:
             required_imports.append(import_line)
+    parameter_sources = _fit_table_sources(tool, source_name_map)
+    if parameter_sources and "import erlab.analysis as era" not in required_imports:
+        required_imports.append("import erlab.analysis as era")
     lines.extend(required_imports)
     style_lines = _style_code_lines()
     if style_lines:
@@ -86,6 +91,12 @@ def generated_code(
             has_custom_code_lines = True
         operation_line_groups.append(operation_lines)
 
+    # Custom steps must see the dataset under the original alias too.
+    if parameter_sources:
+        lines.append("")
+        lines.extend(
+            f"{name} = era.fit.parameter_dataset({name})" for name in parameter_sources
+        )
     if source_name_replacements and has_custom_code_lines:
         lines.extend(["", *_source_alias_assignment_lines(source_name_replacements)])
 
@@ -105,6 +116,30 @@ def generated_code(
         lines.extend(operation_lines)
 
     return "\n".join(lines)
+
+
+def _fit_table_sources(
+    tool: FigureComposerTool, source_name_map: Mapping[str, str] | None
+) -> list[str]:
+    """Find accepted tables that full replay must convert before plotting."""
+    if not source_name_map:
+        # Standalone plotting code already takes the saved numeric datasets.
+        return []
+    names = []
+    for source in tool._document.recipe.sources:
+        if source.kind != "fit_parameters" or source.name not in source_name_map:
+            continue
+        spec = parse_tool_provenance_spec(source.provenance_spec)
+        if spec is None or not spec.steps:
+            continue
+        # Native histories always produce arrays, including a selection
+        # from a larger fit table. A standalone fit may return a Dataset.
+        fit = spec.steps[-1].operation
+        if spec._recording is not None or (
+            isinstance(fit, ModelFitOperation) and fit.parameter is None
+        ):
+            names.append(source_name_map[source.name])
+    return names
 
 
 def _source_selection_code_lines(

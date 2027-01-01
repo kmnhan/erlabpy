@@ -31,6 +31,12 @@ the figure. Use
 {guilabel}`Reveal in Manager` to select their source rows and bring the Manager to
 the front.
 
+For a two-dimensional fit, a parameter plot uses the same fitted values and standard
+errors as the parameter windows in ImageTool. A new fit leaves the figure unchanged
+until you select {guilabel}`Refresh`. Refresh reads the completed results without
+running the fit again. If only some curves have been fitted, the plot has gaps for
+the missing curves.
+
 The {guilabel}`Add to Figure…` action in ImageTool Manager can create a figure, add a
 plotting step, add a source without changing the recipe, or replace a source. See
 {ref}`how-to-gui-reuse-figure-recipe` for the replacement procedure.
@@ -81,10 +87,9 @@ There are several step types:
   error bars, and a model confidence band. Uses {func}`erlab.plotting.plot_fit`.
 - {guilabel}`Fit parameters` for fitted parameter values and their standard errors.
   Select a parameter from a one-dimensional fit or plot its values across a scan.
-- {guilabel}`Line/Profile` for extracted one-dimensional profiles. This also provides an
-  ability to create MDC/EDC stack plots. You can either use this step as a simple
-  interface to {meth}`xarray.DataArray.plot` with 1D data, or use it to extract multiple
-  profiles from higher dimensional data.
+- {guilabel}`Line/Profile` for extracted one-dimensional profiles. You can use this step
+  as a simple interface to {meth}`xarray.DataArray.plot` with 1D data, or extract a stack
+  of momentum or energy distribution curves from higher dimensional data.
 - {guilabel}`BZ Overlay` for in-plane and out-of-plane Brillouin-zone slice overlays
   drawn with {func}`erlab.plotting.plot_in_plane_bz` and
   {func}`erlab.plotting.plot_out_of_plane_bz`.
@@ -101,14 +106,6 @@ There are several step types:
 
 Selecting a step opens its controls, which vary based on the step type. Each control is
 an interface to an argument passed onto the underlying function or method.
-
-:::{tip}
-
-Most controls have a tooltip that appears when you hover over them. Some steps have a
-button that leads to the relevant documentation webpage for the underlying function or
-method.
-
-:::
 
 Use the checkbox beside a step to enable or disable it. Steps can be cut, copied,
 pasted, or removed from the toolbar. Reorder steps by dragging their rows. Use the

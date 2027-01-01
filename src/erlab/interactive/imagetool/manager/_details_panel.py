@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import html
-import itertools
 import json
 import logging
 import traceback
@@ -15,42 +13,56 @@ from qtpy import QtCore, QtGui, QtWidgets
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab.interactive._widgets import _CenteredIconToolButton
-from erlab.interactive.imagetool._provenance._graph import (
+from erlab._provenance import FileSource, Follow, Pin
+from erlab._provenance._document import CopiedSteps, SelectedSteps
+from erlab._provenance._model import (
+    DerivationEntry,
+    ScriptInput,
+    ToolProvenanceSpec,
+    _direct_replay_source_name,
+    _ProvenanceDisplayRow,
+)
+from erlab._provenance._operations import (
+    ArithmeticOperation,
+    ClipOperation,
+    DenoiseOperation,
+    FillNaOperation,
+    GaussianFilterOperation,
+    ImageDerivativeOperation,
+    PythonOperation,
+    ScriptCodeOperation,
+)
+from erlab._provenance._recorded_code import (
+    _notebook_name,
+    exported_program_code,
+    recorded_code,
+)
+from erlab._provenance._replay import (
+    InputChoiceRequired,
     ReplayGraphError,
     SelectedProvenanceScope,
     compile_replay_graph,
     emit_replay_code,
     script_inputs_code,
     selected_provenance_code,
-    selected_steps_spec,
 )
-from erlab.interactive.imagetool._provenance._model import (
-    DerivationEntry,
-    ReplayStep,
-    ScriptInput,
-    ToolProvenanceOperation,
-    ToolProvenanceSpec,
-    _direct_replay_source_name,
-    _ProvenanceDisplayRow,
-    _ProvenanceStepRef,
-    parse_script_inputs,
-    parse_tool_provenance_spec,
-    strip_partial_operation_groups,
+from erlab.interactive._widgets import _CenteredIconToolButton
+from erlab.interactive.imagetool.manager._source_labels import (
+    script_input_source_label,
+    window_source_label,
 )
-from erlab.interactive.imagetool._provenance._operations import ScriptCodeOperation
-from erlab.interactive.imagetool.manager._source_labels import script_input_source_label
 from erlab.interactive.imagetool.manager._widgets import (
     _METADATA_DERIVATION_ACTIVATABLE_ROLE,
-    _METADATA_DERIVATION_CODE_ROLE,
-    _METADATA_DERIVATION_COPYABLE_ROLE,
+    _METADATA_DERIVATION_INPUT_ROLE,
+    _METADATA_DERIVATION_NUMBER_ROLE,
     _METADATA_DERIVATION_ROW_ROLE,
+    _METADATA_DERIVATION_SETTINGS_ROLE,
     _METADATA_DERIVATION_TARGET_ROWS_ROLE,
-    _QWIDGETSIZE_MAX,
     _ElidedValueLabel,
     _LoadSourceDetailsDialog,
 )
 from erlab.interactive.imagetool.manager._wrapper import (
+    _axis_label,
     _ImageToolWrapper,
     _ManagedWindowNode,
     _MetadataField,
@@ -61,8 +73,8 @@ if typing.TYPE_CHECKING:
     import pathlib
     from collections.abc import Iterable
 
+    from erlab._provenance._files import _LoadSourceDetails
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
-    from erlab.interactive.imagetool._load_source import _LoadSourceDetails
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 logger = logging.getLogger(__name__)
@@ -70,7 +82,7 @@ logger = logging.getLogger(__name__)
 _TOOL_PREVIEW_UPDATE_DELAY_MS = 250
 _PROVENANCE_STEPS_CLIPBOARD_MIME = "application/x-erlab-imagetool-provenance-steps+json"
 _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE = "erlab.imagetool.provenance.steps"
-_PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION = 3
+_PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION = CopiedSteps.version
 _MAXIMUM_WRAPPED_METADATA_LINES = 4
 _MAXIMUM_DERIVATION_TOOLTIP_WIDTH = 720
 _MULTI_PROVENANCE_DIFFERENCE_LABEL = "Steps differ across selected ImageTools"
@@ -79,54 +91,56 @@ _MULTI_PROVENANCE_DIFFERENCE_ROW = _ProvenanceDisplayRow(
 )
 
 
-@dataclasses.dataclass(frozen=True)
-class _ProvenanceStepsClipboardPayload:
-    spec: ToolProvenanceSpec
-    source_manager_id: str | None = None
-
-    @property
-    def steps(self) -> tuple[ReplayStep, ...]:
-        primary = next(
-            (
-                item
-                for item in self.spec.replay_inputs
-                if item.name == self.spec.replay_primary_input
-            ),
-            None,
+def _step_summary(row: _ProvenanceDisplayRow) -> tuple[str, str]:
+    """Keep exact parameters in the tooltip and the editor."""
+    op = row.operation
+    if isinstance(op, ArithmeticOperation):
+        if op.unary and op.symbol == "-":
+            return "Negate", "−data"
+        return "Arithmetic", op.derivation_label()
+    if isinstance(op, ClipOperation):
+        return "Clip", " · ".join(
+            f"{name} {value:g}"
+            for name, value in (("Minimum", op.min), ("Maximum", op.max))
+            if value is not None
         )
-        nested = None if primary is None else primary.resolved_provenance_spec()
+    if isinstance(op, FillNaOperation):
+        return "Fill missing values", f"Fill value {op.value:g}"
+    if isinstance(op, DenoiseOperation):
+        size = (op.resize, op.resize) if isinstance(op.resize, int) else op.resize
+        detail = f"{size[0]} × {size[1]}"
+        if op.tta:
+            detail += " · Average over 8 directions"
+        return "Denoise", detail
+    if isinstance(op, GaussianFilterOperation):
+        return "Gaussian filter", " · ".join(
+            f"\N{GREEK SMALL LETTER SIGMA}(E) = {float(value) * 1000:.4g} meV"
+            if dim == "eV"
+            else f"\N{GREEK SMALL LETTER SIGMA}({_axis_label(dim)}) = {value:.4g}"
+            for dim, value in op.sigma.items()
+        )
+    if isinstance(op, ImageDerivativeOperation) and op.method == "curvature1d":
         return (
-            () if nested is None else _ProvenanceStepsClipboardPayload(nested).steps
-        ) + self.spec.steps
-
-    @property
-    def active_name(self) -> str:
-        return self.spec.active_name or "derived"
-
-    @property
-    def primary_input(self) -> str | None:
-        return self.spec.replay_primary_input
-
-    @property
-    def script_inputs(self) -> tuple[ScriptInput, ...]:
-        return tuple(
-            item for item in self.spec.replay_inputs if item.name != self.primary_input
+            "1D curvature",
+            f"Along {_axis_label(op.kwargs['along'])} · a₀ = {op.kwargs['a0']:g}",
         )
-
-    @property
-    def operations(self) -> tuple[ToolProvenanceOperation, ...]:
-        return tuple(step.operation for step in self.steps)
-
-    @property
-    def contains_script(self) -> bool:
-        return any(
-            isinstance(operation, ScriptCodeOperation) for operation in self.operations
-        )
+    if isinstance(op, PythonOperation | ScriptCodeOperation) and op.code:
+        return "Python", op.code.strip().splitlines()[0]
+    if row.recorded_input is not None and row.entry.label != "Missing":
+        label = row.entry.label.partition(" from ")[2]
+        if not label or label == "Saved":
+            return "Saved input", ""
+        return ("Steps from " if row.has_children else "Input from ") + label, ""
+    if op is not None:
+        name, _, settings = row.entry.label.partition("(")
+        if settings.endswith(")"):
+            return name, settings[:-1]
+    return row.entry.label, ""
 
 
 def _provenance_step_clipboard_payload(
     mime_data: QtCore.QMimeData | None,
-) -> _ProvenanceStepsClipboardPayload | None:
+) -> CopiedSteps | None:
     if mime_data is None:
         return None
     payload_text: str | None = None
@@ -149,84 +163,8 @@ def _provenance_step_clipboard_payload(
             return None
         if payload.get("type") != _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE:
             return None
-        version = payload.get("version")
-        if version not in {1, 2, _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION}:
-            return None
-        if version == _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION:
-            spec = parse_tool_provenance_spec(payload.get("provenance_spec"))
-            source_manager_id = payload.get("source_manager_id")
-            if spec is None or spec.kind != "script":
-                return None
-            if source_manager_id is not None and not isinstance(source_manager_id, str):
-                return None
-            result = _ProvenanceStepsClipboardPayload(spec, source_manager_id)
-            return result if result.steps else None
-        if version == 1:
-            operations_payload = payload.get("operations")
-            if not isinstance(operations_payload, list):
-                return None
-            raw_steps = [{"operation": operation} for operation in operations_payload]
-            primary_input = None
-            script_inputs = ()
-            source_manager_id = None
-        else:
-            raw_steps = payload.get("steps")
-            raw_inputs = payload.get("script_inputs", [])
-            if not isinstance(raw_steps, list) or not isinstance(raw_inputs, list):
-                return None
-            primary_input = payload.get("primary_input")
-            if primary_input is not None and not isinstance(primary_input, str):
-                return None
-            if primary_input is not None:
-                ScriptInput(name=primary_input)
-            script_inputs = parse_script_inputs(raw_inputs)
-            names = {item.name for item in script_inputs}
-            if len(names) != len(script_inputs) or primary_input in names:
-                return None
-            source_manager_id = payload.get("source_manager_id")
-            if source_manager_id is not None and not isinstance(source_manager_id, str):
-                return None
-        active_name = payload.get("active_name")
-        if not isinstance(active_name, str) or not active_name:
-            active_name = "derived"
-        spec = parse_tool_provenance_spec(
-            {
-                "kind": "script",
-                "start_label": "Apply selected provenance steps",
-                "active_name": active_name,
-                "primary_input": primary_input,
-                "script_inputs": (
-                    *((ScriptInput(name=primary_input),) if primary_input else ()),
-                    *script_inputs,
-                ),
-                "steps": raw_steps,
-            }
-        )
-        if spec is None or not spec.steps:
-            return None
-        if version == 1:
-            operations = strip_partial_operation_groups(spec.operations)
-            spec = spec.model_copy(
-                update={
-                    "steps": tuple(
-                        ReplayStep(operation=operation) for operation in operations
-                    )
-                }
-            )
-        else:
-            available_names = names | ({primary_input} if primary_input else set())
-            if any(
-                name not in available_names
-                for step in spec.steps
-                for name in step.input_bindings.values()
-            ):
-                return None
-        return _ProvenanceStepsClipboardPayload(spec, source_manager_id)
-    except (
-        TypeError,
-        ValueError,
-        json.JSONDecodeError,
-    ):
+        return CopiedSteps.from_payload(payload)
+    except (TypeError, ValueError):
         return None
 
 
@@ -234,7 +172,6 @@ class _DetailsPanelController:
     def __init__(self, manager: ImageToolManager) -> None:
         self._manager = manager
         self._note_editor_dirty = False
-        self._metadata_derivation_spec: ToolProvenanceSpec | None = None
         self._metadata_fields_cache: tuple[_MetadataField, ...] = ()
         self._metadata_derivation_key: tuple[object, ...] | None = None
         self._metadata_multi_node_uids: tuple[str, ...] = ()
@@ -362,10 +299,148 @@ class _DetailsPanelController:
         self._manager.notes_editor.clear()
         self._commit_note_editor()
 
+    def _set_graph_auto(self, enabled: bool) -> None:
+        uid = self._manager._metadata_node_uid
+        if uid is not None:
+            self._manager._node_for_target(uid)._set_source_auto_update(enabled)
+
+    def _update_result(self) -> None:
+        uid = self._manager._metadata_node_uid
+        if uid is not None:
+            self._manager._lineage_controller._refresh_source_chain_to_uid(uid)
+
+    def _reveal_source(self, uid: str) -> None:
+        if uid in {"inputs:recorded", "inputs:update"}:
+            selected = self._manager._metadata_node_uid
+            if selected is None:
+                return
+            operations = self._manager._operations
+            inputs = (
+                operations.graph.recorded_inputs(selected)
+                if uid == "inputs:recorded"
+                else operations.graph.update_inputs(selected)
+            )
+            changed = operations.graph.changed_inputs(selected)
+            label = self._manager.metadata_provenance_page.sources
+            menu = QtWidgets.QMenu(label)
+            for slot, binding in inputs:
+                text = f"{slot} · {operations.input_label(binding)}"
+                if isinstance(binding, Follow) and binding in changed:
+                    text += " (changed)"
+                action = QtGui.QAction(text.replace("&", "&&"), menu)
+                menu.addAction(action)
+                if (
+                    isinstance(binding, Follow)
+                    and binding.entry_id in self._manager._tool_graph.nodes
+                ):
+                    action.setData(binding.entry_id)
+                else:
+                    action.setEnabled(False)
+            choice = menu.exec(label.mapToGlobal(label.rect().bottomLeft()))
+            menu.deleteLater()
+            if choice is None or not choice.data():
+                return
+            uid = choice.data()
+        self._manager.reveal_nodes((uid,))
+
+    def _source_links(
+        self,
+        inputs: tuple[tuple[str, Follow | FileSource | Pin], ...],
+        *,
+        changed: set[Follow] | None = None,
+        recorded: bool = True,
+    ) -> str:
+        operations = self._manager._operations
+        if len(inputs) > 3:
+            target = "recorded" if recorded else "update"
+            text = f'<a href="inputs:{target}">{len(inputs)} sources</a>'
+            if changed:
+                names = [
+                    slot
+                    for slot, source in inputs
+                    if isinstance(source, Follow) and source in changed
+                ]
+                if names:
+                    label = (
+                        html.escape(names[0]) if len(names) == 1 else str(len(names))
+                    )
+                    text += f" · {label} changed"
+            return text
+        links = []
+        for slot, binding in inputs:
+            text = html.escape(operations.input_label(binding))
+            if (
+                isinstance(binding, Follow)
+                and (node := self._manager._tool_graph.nodes.get(binding.entry_id))
+                is not None
+            ):
+                if node.is_imagetool and node.name:
+                    text = (
+                        text.removeprefix("ImageTool ") + " · " + html.escape(node.name)
+                    )
+                text = f'<a href="{html.escape(node.uid)}">{text}</a>'
+            if len(inputs) > 1:
+                text = f"{html.escape(slot)} · {text}"
+                if isinstance(binding, Follow) and changed and binding in changed:
+                    text += " (changed)"
+            links.append(text)
+        if links and recorded:
+            links[0] = ("Source  " if len(inputs) == 1 else "Sources  ") + links[0]
+        return "<br>".join(links)
+
+    def _show_result(self, node: _ManagedWindowNode) -> None:
+        uid = node.uid
+        operations = self._manager._operations
+        graph = operations.graph
+        page = self._manager.metadata_provenance_page
+        page.summary.show()
+        page.title.set_full_text(node.display_text.replace(": ", " · ", 1))
+        sources = tuple(graph.update_inputs(uid))
+        state = graph.source_state(uid)
+        pending = state != "fresh"
+        used = tuple(graph.recorded_inputs(uid))
+        text = self._source_links(
+            used,
+            changed=graph.changed_inputs(uid) if pending and len(used) > 1 else None,
+        )
+        if sources != used and sources:
+            if text:
+                text += "<br>"
+            text += "On update  " + self._source_links(sources, recorded=False)
+        page.sources.setText(text)
+        page.sources.setVisible(bool(text))
+
+        status = graph.dependency_status(uid)
+        live = [
+            source
+            for _, source in sources
+            if isinstance(source, Follow)
+            and source.entry_id in self._manager._tool_graph.nodes
+        ]
+        label = operations.input_label(live[0]) if len(live) == 1 else ""
+        if state == "unavailable":
+            message = "Update unavailable"
+        elif status == "changed" and label:
+            message = f"{label} changed"
+        elif pending:
+            message = "Update available"
+        elif status == "missing":
+            message = "Input closed"
+        else:
+            message = "Up to date" if sources else ""
+        page.set_status(message, pending or status == "missing")
+        page.update_button.setVisible(pending and state != "unavailable")
+        page.auto_check.setVisible(bool(live))
+        page.auto_check.setText(
+            f"Update when {label} changes" if label else "Update when inputs change"
+        )
+        with QtCore.QSignalBlocker(page.auto_check):
+            page.auto_check.setChecked(graph.auto_enabled(uid))
+
     def _clear_metadata(self) -> None:
-        self._manager._metadata_full_code_available = False
+        self._manager.metadata_provenance_page.clear_summary()
+        self._manager._metadata_copy_full_action.setVisible(False)
         self._manager._metadata_node_uid = None
-        self._metadata_derivation_spec = None
         self._metadata_fields_cache = ()
         self._metadata_derivation_key = None
         self._metadata_multi_node_uids = ()
@@ -376,16 +451,17 @@ class _DetailsPanelController:
         self._manager._update_metadata_pane()
 
     def _set_metadata_node(self, node: _ImageToolWrapper | _ManagedWindowNode) -> None:
+        self._show_result(node)
         same_node = self._manager._metadata_node_uid == node.uid
         self._metadata_multi_node_uids = ()
         self._set_notes_node(node)
-        displayed_spec = node.passive_displayed_provenance_spec
-        if displayed_spec is None and node.tool_window is not None:
-            displayed_spec = node.displayed_provenance_spec
-        self._manager._metadata_full_code_available = (
-            displayed_spec is not None or node.tool_window is not None
+        operations = self._manager._operations
+        self._manager._metadata_copy_full_action.setVisible(
+            node.tool_window is not None
+            or operations.graph.has_recorded_derivation(node.uid)
+            or operations.graph.watch(node.uid) is not None
+            or operations.history_spec(node) is not None
         )
-        self._metadata_derivation_spec = displayed_spec
         self._manager._metadata_node_uid = node.uid
         fields = tuple(node.metadata_fields)
         fields_changed = not same_node or fields != self._metadata_fields_cache
@@ -411,9 +487,13 @@ class _DetailsPanelController:
 
             with QtCore.QSignalBlocker(self._manager.metadata_derivation_list):
                 self._manager.metadata_derivation_list._clear_contents_safely()
+                number = 0
                 for row in self._current_derivation_display_rows(node):
                     item = self._metadata_derivation_item(row)
-                    self._manager.metadata_derivation_list.addItem(item)
+                    if row.operation is not None:
+                        number += 1
+                        item.setData(0, _METADATA_DERIVATION_NUMBER_ROLE, number)
+                    self._manager.metadata_derivation_list.addTopLevelItem(item)
                     self._restore_metadata_derivation_item_state(
                         item,
                         row,
@@ -542,11 +622,11 @@ class _DetailsPanelController:
         self,
         nodes: list[_ImageToolWrapper | _ManagedWindowNode],
     ) -> None:
+        self._manager.metadata_provenance_page.clear_summary()
         node_uids = tuple(node.uid for node in nodes)
         same_selection = self._metadata_multi_node_uids == node_uids
-        self._manager._metadata_full_code_available = False
+        self._manager._metadata_copy_full_action.setVisible(False)
         self._manager._metadata_node_uid = None
-        self._metadata_derivation_spec = None
         self._metadata_multi_node_uids = node_uids
         self._set_notes_node(None)
         fields_changed = bool(self._metadata_fields_cache)
@@ -586,7 +666,7 @@ class _DetailsPanelController:
                         row,
                         target_rows=target_rows,
                     )
-                    self._manager.metadata_derivation_list.addItem(item)
+                    self._manager.metadata_derivation_list.addTopLevelItem(item)
                     self._restore_metadata_derivation_item_state(
                         item,
                         row,
@@ -606,41 +686,21 @@ class _DetailsPanelController:
         else:
             self._manager.text_box.setHtml(content)
 
-    def _script_input_current_node_label(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-    ) -> str:
-        path = self._manager._tool_graph.node_path(node)
-        display_index = (
-            ".".join(str(index) for index in path) if path is not None else node.uid
-        )
-        label = (
-            f"ImageTool {display_index}"
-            if node.is_imagetool
-            else f"{node.type_badge_text or 'Tool'} {display_index}"
-        )
-        if node.name:
-            label += f": {node.name}"
-        return label
-
     def _script_input_labels_cache_key(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-    ) -> tuple[tuple[str, str | None], ...]:
+    ) -> tuple[tuple[str, str | None, str | None], ...]:
         graph = self._manager._tool_graph
-        keys: list[tuple[str, str | None]] = []
-        seen: set[str] = set()
-        for ref in self._manager._lineage_controller._dependency_refs_for_uid(node.uid):
-            if ref.node_uid in seen:
-                continue
-            seen.add(ref.node_uid)
-            node = graph.nodes.get(ref.node_uid)
+        keys: list[tuple[str, str | None, str | None]] = []
+        for uid in self._manager._operations.graph.live_sources(node.uid):
+            source = graph.nodes.get(uid)
             keys.append(
                 (
-                    ref.node_uid,
+                    uid,
                     None
-                    if node is None
-                    else self._script_input_current_node_label(node),
+                    if source is None
+                    else window_source_label(self._manager, source),
+                    None if source is None else source.snapshot_token,
                 )
             )
         return tuple(keys)
@@ -660,70 +720,52 @@ class _DetailsPanelController:
             "Missing" if label == "Missing" else f"Use {script_input.name} from {label}"
         )
 
-    @staticmethod
-    def _script_input_for_row(
-        spec: ToolProvenanceSpec | None,
-        row: _ProvenanceDisplayRow,
-    ) -> ScriptInput | None:
-        ref = row.replay_ref
-        if (
-            spec is None
-            or ref is None
-            or ref.kind != "script_input"
-            or ref.script_input_index is None
-        ):
-            return None
-        current = spec
-        for index in row.script_input_path:
-            if current.kind != "script" or index >= len(current.replay_inputs):
-                return None
-            nested = current.replay_inputs[index].resolved_provenance_spec()
-            if nested is None:
-                return None
-            current = nested
-        if current.kind != "script" or ref.script_input_index >= len(
-            current.replay_inputs
-        ):
-            return None
-        return current.replay_inputs[ref.script_input_index]
-
-    def _current_derivation_display_row(
-        self,
-        row: _ProvenanceDisplayRow,
-        spec: ToolProvenanceSpec | None,
-    ) -> _ProvenanceDisplayRow:
-        children = tuple(
-            self._current_derivation_display_row(
-                child,
-                spec,
-            )
-            for child in row.children
-        )
-        script_input = self._script_input_for_row(spec, row)
-        label = (
-            None
-            if script_input is None
-            else self._script_input_row_label(
-                script_input,
-            )
-        )
-        if label is None and children == row.children:
-            return row
-        entry = row.entry if label is None else replace(row.entry, label=label)
-        return replace(row, entry=entry, children=children)
-
     def _current_derivation_display_rows(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
+        self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> list[_ProvenanceDisplayRow]:
-        spec = node.passive_displayed_provenance_spec
-        return [
-            self._current_derivation_display_row(
-                row,
-                spec,
-            )
-            for row in node.derivation_display_rows
-        ]
+        return self._visible_steps(node.derivation_display_rows)
+
+    def _visible_steps(
+        self, rows: tuple[_ProvenanceDisplayRow, ...]
+    ) -> list[_ProvenanceDisplayRow]:
+        visible = []
+        for row in rows:
+            if row.is_layout:
+                continue
+            if (
+                row.replay_ref is not None
+                and row.replay_ref.kind == "start"
+                and row.entry.code is None
+                and (len(rows) > 1 or row.scope == "source")
+            ):
+                continue
+            if (item := row.recorded_input) is not None:
+                if not self._has_input_steps(item):
+                    # The header already links to a current, unprocessed input.
+                    # Keep a saved version available after its source changes.
+                    editor = self._manager._provenance_edit_controller
+                    if editor.current_input_owner(row) is not None:
+                        continue
+                    row = replace(row, _children_factory=None)
+                label = self._script_input_row_label(item)
+                if label != row.entry.label:
+                    row = replace(row, entry=replace(row.entry, label=label))
+            visible.append(row)
+        return visible
+
+    def _has_input_steps(self, item: ScriptInput) -> bool:
+        store = self._manager._provenance_revisions
+        if item.source_spec is not None or (
+            item.revision_id is not None and store.has_native_producer(item.revision_id)
+        ):
+            return True
+        program = store.input_producer(item)
+        return program is not None and bool(
+            program.operations
+            or program.file_load_source
+            or program.replay_inputs
+            or (program.seed_code and not _direct_replay_source_name(program))
+        )
 
     @staticmethod
     def _flatten_derivation_rows(
@@ -746,7 +788,11 @@ class _DetailsPanelController:
         target_rows: tuple[tuple[str, _ProvenanceDisplayRow], ...] = (),
     ) -> QtWidgets.QTreeWidgetItem:
         entry = row.entry
-        item = QtWidgets.QTreeWidgetItem([entry.label])
+        title, settings = _step_summary(row)
+        item = QtWidgets.QTreeWidgetItem([title])
+        item.setData(0, _METADATA_DERIVATION_INPUT_ROLE, row.recorded_input is not None)
+        item.setData(0, _METADATA_DERIVATION_SETTINGS_ROLE, settings)
+        item.setData(0, QtCore.Qt.ItemDataRole.AccessibleDescriptionRole, settings)
         if target_rows:
             can_activate, activation_reason = (
                 self._manager._provenance_edit_controller.can_edit_rows(target_rows)
@@ -762,30 +808,37 @@ class _DetailsPanelController:
                 _MAXIMUM_DERIVATION_TOOLTIP_WIDTH,
             )
         ]
-        if not can_activate and activation_reason:
+        if can_activate:
+            code = self._manager._provenance_edit_controller.uses_code_editor(row)
+            item.setData(
+                1,
+                QtCore.Qt.ItemDataRole.AccessibleTextRole,
+                "Edit code…" if code else "Edit…",
+            )
+        elif row.recorded_input is not None:
+            if row.has_children:
+                tooltip_lines.append(
+                    "Expand to see the steps that produced this input."
+                )
+            if not target_rows:
+                editor = self._manager._provenance_edit_controller
+                if editor.current_input_owner(row) is not None:
+                    action = "Show source"
+                elif editor.can_open_input_row(row)[0]:
+                    action = "Open copy"
+                else:
+                    action = ""
+                if action:
+                    item.setData(1, QtCore.Qt.ItemDataRole.AccessibleTextRole, action)
+                    can_activate = True
+        elif activation_reason and row.edit_ref is not None:
             tooltip_lines.extend(("", activation_reason))
-        if (
-            not entry.copyable
-            and entry.code is None
-            and not entry.label.startswith("Start from ")
-        ):
-            tooltip_lines.extend(("", "Replay code is unavailable for this step."))
         item.setToolTip(0, "\n".join(tooltip_lines))
-        item.setData(0, _METADATA_DERIVATION_CODE_ROLE, entry.code)
-        item.setData(0, _METADATA_DERIVATION_COPYABLE_ROLE, entry.copyable)
         item.setData(0, _METADATA_DERIVATION_ROW_ROLE, row)
         item.setData(0, _METADATA_DERIVATION_ACTIVATABLE_ROLE, can_activate)
         item.setData(0, _METADATA_DERIVATION_TARGET_ROWS_ROLE, target_rows)
         if row is _MULTI_PROVENANCE_DIFFERENCE_ROW:
             item.setDisabled(True)
-        if not can_activate:
-            item.setForeground(
-                0,
-                self._manager.metadata_derivation_list.palette().color(
-                    QtGui.QPalette.ColorGroup.Disabled,
-                    QtGui.QPalette.ColorRole.Text,
-                ),
-            )
         if row.has_children or any(
             target_row.has_children for _uid, target_row in target_rows
         ):
@@ -865,11 +918,7 @@ class _DetailsPanelController:
                 if node is None:
                     return
                 current_rows = tuple(
-                    self._current_derivation_display_row(
-                        child_row,
-                        node.passive_displayed_provenance_spec,
-                    )
-                    for child_row in target_row.materialized_children()
+                    self._visible_steps(target_row.materialized_children())
                 )
                 rows_by_node.append((node, current_rows))
             for current_row, current_targets in self._multi_provenance_rows(
@@ -887,11 +936,7 @@ class _DetailsPanelController:
                     expanded_rows=expanded_rows,
                 )
             return
-        for child_row in row.materialized_children():
-            current_row = self._current_derivation_display_row(
-                child_row,
-                self._metadata_derivation_spec,
-            )
+        for current_row in self._visible_steps(row.materialized_children()):
             child_item = self._metadata_derivation_item(current_row)
             item.addChild(child_item)
             self._restore_metadata_derivation_item_state(
@@ -1107,11 +1152,11 @@ class _DetailsPanelController:
                 load_code = current.load_source_code(assign=source_name)
                 if load_code is not None:
                     return source_name, load_code
-            if current.parent_uid is None:
+            if current.image_source_uid is None:
                 return None
             if current.provenance_spec is None:
                 return None
-            current = self._manager._parent_node(current)
+            current = current.image_source()
 
     def _prompt_replay_input_name(
         self, node: _ImageToolWrapper | _ManagedWindowNode
@@ -1146,7 +1191,11 @@ class _DetailsPanelController:
         has_details = bool(self._manager._metadata_detail_labels)
         derivation_count = self._manager.metadata_derivation_list.topLevelItemCount()
         has_note_target = self._manager._notes_node_uid is not None
-        has_metadata = has_details or derivation_count > 0 or has_note_target
+        has_history = (
+            derivation_count > 0
+            or not self._manager.metadata_provenance_page.summary.isHidden()
+        )
+        has_metadata = has_details or has_history or has_note_target
 
         self._manager.metadata_group.setVisible(has_metadata)
         self._manager.metadata_details_widget.setVisible(has_details)
@@ -1162,9 +1211,7 @@ class _DetailsPanelController:
         self._manager.inspector_tabs.setTabEnabled(
             details_index, has_details or not has_metadata
         )
-        self._manager.inspector_tabs.setTabEnabled(
-            provenance_index, derivation_count > 0
-        )
+        self._manager.inspector_tabs.setTabEnabled(provenance_index, has_history)
         self._manager.inspector_tabs.setTabEnabled(notes_index, has_note_target)
         if current_widget is self._manager.metadata_details_page and not has_details:
             if derivation_count > 0:
@@ -1174,8 +1221,7 @@ class _DetailsPanelController:
             elif has_note_target:
                 self._manager.inspector_tabs.setCurrentWidget(self._manager.notes_page)
         elif (
-            current_widget is self._manager.metadata_provenance_page
-            and derivation_count == 0
+            current_widget is self._manager.metadata_provenance_page and not has_history
         ):
             if has_details:
                 self._manager.inspector_tabs.setCurrentWidget(
@@ -1193,160 +1239,67 @@ class _DetailsPanelController:
                     self._manager.metadata_provenance_page
                 )
 
-        if derivation_count == 0:
-            self._manager.metadata_derivation_list.setMinimumHeight(0)
-            self._manager.metadata_derivation_list.setMaximumHeight(0)
-        else:
-            row_height = self._manager.metadata_derivation_list.sizeHintForRow(0)
-            if row_height <= 0:
-                row_height = self._manager.fontMetrics().height() + 8
-            visible_rows = min(derivation_count, 4)
-            frame = self._manager.metadata_derivation_list.frameWidth() * 2
-            height = visible_rows * row_height + frame + 4
-            self._manager.metadata_derivation_list.setMinimumHeight(height)
-            self._manager.metadata_derivation_list.setMaximumHeight(_QWIDGETSIZE_MAX)
-
+        self._fit_provenance_page()
         self._manager.metadata_details_widget.updateGeometry()
         self._manager.metadata_derivation_list.updateGeometry()
         self._manager.metadata_details_widget.sync_height_for_width()
         self._manager.metadata_group.updateGeometry()
 
-    def _selected_derivation_items(self) -> list[QtWidgets.QTreeWidgetItem]:
-        items = typing.cast(
-            "list[QtWidgets.QTreeWidgetItem]",
-            list(self._manager.metadata_derivation_list.selectedItems()),
+    def _fit_provenance_page(self) -> None:
+        """Keep local steps visible when a workspace restores a small inspector."""
+        page = self._manager.metadata_provenance_page
+        tabs = self._manager.inspector_tabs
+        if tabs.currentWidget() is not page:
+            return
+        splitter = self._manager.right_splitter
+        sizes = splitter.sizes()
+        if len(sizes) != 3 or not sizes[2]:
+            return
+        tree = page.steps
+        metrics = tree.fontMetrics()
+        height = sum(
+            metrics.height()
+            * (2 if item.data(0, _METADATA_DERIVATION_SETTINGS_ROLE) else 1)
+            + (10 if item.data(0, _METADATA_DERIVATION_INPUT_ROLE) else 23)
+            for i in range(min(5, tree.topLevelItemCount()))
+            if (item := tree.topLevelItem(i)) is not None
         )
-        return sorted(items, key=self._manager.metadata_derivation_list.display_order)
+        bar = tabs.tabBar()
+        height += (
+            bar.sizeHint().height() if bar is not None else 0
+        ) + page.summary.sizeHint().height()
+        height += page.auto_check.sizeHint().height() + 60
+        total = sum(sizes)
+        needed = min(height, total * 3 // 5)
+        if needed > sizes[2]:
+            remaining = total - needed
+            first = remaining * sizes[0] // max(1, sizes[0] + sizes[1])
+            splitter.setSizes([first, remaining - first, needed])
+
+    def _selected_derivation_items(self) -> list[QtWidgets.QTreeWidgetItem]:
+        tree = self._manager.metadata_derivation_list
+        items = tree.selectedItems()
+        if len(items) < 2:
+            return items
+        # Qt walks the materialized items in tree order, including selected
+        # children of collapsed rows. Unopened branches stay unloaded.
+        iterator = QtWidgets.QTreeWidgetItemIterator(
+            tree, QtWidgets.QTreeWidgetItemIterator.IteratorFlag.Selected
+        )
+        ordered = []
+        while (item := iterator.value()) is not None:
+            ordered.append(item)
+            iterator += 1
+        return ordered
 
     def _selected_derivation_scopes(
         self,
-    ) -> list[SelectedProvenanceScope]:
-        groups = [
-            tuple(group)
-            for _key, group in itertools.groupby(
-                self._selected_derivation_steps(),
-                key=lambda entry: (
-                    entry[0],
-                    entry[2].scope,
-                    entry[2].script_input_path,
-                ),
-            )
-        ]
-        selected: list[SelectedProvenanceScope] = []
-        for group_index, rows in enumerate(groups):
-            spec = rows[0][1]
-            if any(entry[1] != spec for entry in rows[1:]):
-                raise ReplayGraphError(
-                    "Selected rows refer to different provenance scopes"
-                )
-            prefix = spec._prefix_before_ref(
-                typing.cast("_ProvenanceStepRef", rows[0][2].replay_ref)
-            )
-            source_name = (
-                _direct_replay_source_name(prefix) if not prefix.operations else None
-            )
-            input_name = source_name or prefix.active_name or "data"
-            output_name = (
-                spec._prefix_through_ref(
-                    typing.cast("_ProvenanceStepRef", rows[-1][2].replay_ref)
-                ).active_name
-                or "derived"
-            )
-            operations = strip_partial_operation_groups(
-                tuple(step.operation for _uid, _spec, _row, step in rows)
-            )
-            selected_spec = selected_steps_spec(
-                tuple(
-                    entry[3].model_copy(update={"operation": operation})
-                    for entry, operation in zip(rows, operations, strict=True)
-                ),
-                input_name=input_name,
-                output_name=output_name,
-                input_alias=prefix.active_name if source_name is not None else None,
-                script_inputs=spec.replay_inputs,
-            )
-
-            uid, _original, row, _step = rows[0]
-            input_scopes: dict[str, int] = {}
-            for index in range(group_index - 1, -1, -1):
-                previous_uid, _previous_spec, previous_row, _previous_step = groups[
-                    index
-                ][0]
-                if previous_uid != uid or previous_row.scope != row.scope:
-                    continue
-                path = previous_row.script_input_path
-                if path[: len(row.script_input_path)] != row.script_input_path:
-                    continue
-                relative_path = path[len(row.script_input_path) :]
-                input_name = selected_spec.replay_primary_input
-                current: ToolProvenanceSpec | None = spec
-                primary_chain = True
-                for depth, input_index in enumerate(relative_path):
-                    if current is None or input_index >= len(current.replay_inputs):
-                        primary_chain = False
-                        break
-                    item = current.replay_inputs[input_index]
-                    if depth == 0:
-                        input_name = item.name
-                    else:
-                        primary_input = (
-                            current.replay_primary_input
-                            or _direct_replay_source_name(current)
-                        )
-                        if item.name != primary_input:
-                            primary_chain = False
-                            break
-                    current = item.resolved_provenance_spec()
-                if (
-                    primary_chain
-                    and input_name is not None
-                    and input_name not in input_scopes
-                    and any(
-                        item.name == input_name for item in selected_spec.replay_inputs
-                    )
-                ):
-                    input_scopes[input_name] = index
-            selected.append(SelectedProvenanceScope(selected_spec, input_scopes))
-        return selected
-
-    def _selected_derivation_code(self) -> str | None:
-        try:
-            scopes = self._selected_derivation_scopes()
-            return (selected_provenance_code(scopes) or None) if scopes else None
-        except ReplayGraphError:
-            return None
-
-    def _selected_derivation_steps(
-        self,
-    ) -> list[tuple[str, ToolProvenanceSpec, _ProvenanceDisplayRow, ReplayStep]]:
-        selected = []
-        selected_refs: dict[
-            tuple[str, str, tuple[int, ...], _ProvenanceStepRef, str | None],
-            ToolProvenanceSpec,
-        ] = {}
-        root_order: list[QtWidgets.QTreeWidgetItem] = []
-
-        def input_first_order(
-            item: QtWidgets.QTreeWidgetItem,
-        ) -> tuple[int | float, ...]:
-            path: list[int] = []
-            current = item
-            while (parent := current.parent()) is not None:
-                path.append(parent.indexOfChild(current))
-                current = parent
-            if current not in root_order:
-                root_order.append(current)
-            root_index = root_order.index(current)
-            # Inputs appear below their consumer in the tree, but execute first.
-            return (root_index, *reversed(path), float("inf"))
-
-        for item in sorted(
-            self._manager._selected_derivation_items(), key=input_first_order
-        ):
-            if not item.data(0, _METADATA_DERIVATION_COPYABLE_ROLE) or not item.data(
-                0, _METADATA_DERIVATION_CODE_ROLE
-            ):
-                continue
+        *,
+        portable: bool = False,
+    ) -> SelectedSteps | list[SelectedProvenanceScope]:
+        rows = []
+        tree = self._manager.metadata_derivation_list
+        for item in self._manager._selected_derivation_items():
             row = typing.cast(
                 "_ProvenanceDisplayRow", item.data(0, _METADATA_DERIVATION_ROW_ROLE)
             )
@@ -1355,79 +1308,61 @@ class _DetailsPanelController:
             if targets:
                 uid, row = targets[0]
             ref = row.replay_ref
-            if ref is None or ref.kind != "operation" or uid is None:
-                continue
-            node = self._manager._tool_graph.nodes.get(uid)
-            if node is None:
-                continue
-            spec = self._manager._provenance_edit_controller._display_spec_for_row(
-                node, row
-            )
-            if spec is None:
-                continue
-            operation = spec._operation_for_ref(ref)
-            if operation is None:
-                continue
-            identity = (uid, row.scope, row.script_input_path, ref, row.revision_id)
-            if identity in selected_refs:
-                if selected_refs[identity] != spec:
-                    raise ReplayGraphError(
-                        "Selected rows refer to different provenance scopes"
-                    )
-                continue
-            selected_refs[identity] = spec
-            step = (
-                spec.steps[typing.cast("int", ref.operation_index)]
-                if spec.kind in {"script", "file"}
-                else ReplayStep(operation=operation)
-            )
-            selected.append((uid, spec, row, step))
-        return selected
+            if ref is None or ref.kind != "operation":
+                continue  # Source and file headings are not calculations.
+            position = []
+            index = tree.indexFromItem(item)
+            while index.isValid():
+                position.append(index.row())
+                index = index.parent()
+            if (
+                uid is None
+                or (node := self._manager._tool_graph.nodes.get(uid)) is None
+            ):
+                raise ReplayGraphError("The source window is no longer available.")
+            spec = None
+            if row.block_revision is None:
+                spec = self._manager._provenance_edit_controller._display_spec_for_row(
+                    node, row
+                )
+            rows.append((tuple(reversed(position)), uid, row, spec))
+        if not rows:
+            return []
 
-    def _selected_derivation_step_payload(
-        self,
-    ) -> _ProvenanceStepsClipboardPayload | None:
+        def choose(names: tuple[str, ...]) -> str | None:
+            name, ok = QtWidgets.QInputDialog.getItem(
+                self._manager,
+                "Copy Steps",
+                "Which input should Paste replace with the selected window?",
+                list(names),
+                0,
+                False,
+            )
+            return name if ok else None
+
+        return self._manager._provenance_revisions.selected_steps(
+            rows, portable=portable, choose=choose if portable else None
+        )
+
+    def _selection_code(
+        self, scopes: SelectedSteps | list[SelectedProvenanceScope]
+    ) -> str | None:
+        if isinstance(scopes, SelectedSteps):
+            return scopes.code()
+        return selected_provenance_code(scopes) or None
+
+    def _can_copy_selection(self) -> bool:
         try:
             scopes = self._selected_derivation_scopes()
-        except ReplayGraphError:
-            return None
-        if not scopes or any(
-            scope.input_scopes != {scope.spec.replay_primary_input: index - 1}
-            for index, scope in enumerate(scopes)
-            if index
-        ):
-            return None
-        spec = scopes[0].spec
-        for scope in scopes[1:]:
-            local = scope.spec
-            spec = local.with_replay_inputs(
-                tuple(
-                    item.model_copy(
-                        update={
-                            "node_uid": None,
-                            "node_snapshot_token": None,
-                            "revision_id": None,
-                            "resolved_revision_id": None,
-                            "source_spec": None,
-                            "provenance_spec": spec.model_dump(mode="json"),
-                        }
-                    )
-                    if item.name == local.replay_primary_input
-                    else item
-                    for item in local.replay_inputs
-                )
+            # Only separate notebook results need a namespace check. Emit
+            # the code for a bound calculation when the user chooses Copy.
+            return isinstance(scopes, SelectedSteps) or bool(
+                scopes and self._selection_code(scopes)
             )
-        payload = _ProvenanceStepsClipboardPayload(
-            spec, self._manager._manager_record.internal_id
-        )
-        if any(
-            not step.operation.live_applicable
-            and not isinstance(step.operation, ScriptCodeOperation)
-            and not step.input_bindings
-            for step in payload.steps
-        ):
-            return None
-        return payload
+        except InputChoiceRequired:
+            return True
+        except ReplayGraphError:
+            return False
 
     def _selected_derivation_row(
         self,
@@ -1521,10 +1456,9 @@ class _DetailsPanelController:
         menu.addAction(self._manager._metadata_revert_step_action)
         menu.addSeparator()
 
-        selected_code = (
-            self._manager._selected_derivation_code() if include_row_actions else None
+        self._manager._metadata_copy_selected_action.setEnabled(
+            include_row_actions and self._can_copy_selection()
         )
-        self._manager._metadata_copy_selected_action.setEnabled(bool(selected_code))
         menu.addAction(self._manager._metadata_copy_selected_action)
         clipboard = QtWidgets.QApplication.clipboard()
         paste_payload = _provenance_step_clipboard_payload(
@@ -1538,8 +1472,7 @@ class _DetailsPanelController:
         self._manager._metadata_paste_steps_action.setEnabled(paste_enabled)
         self._manager._metadata_paste_steps_action.setToolTip(paste_reason)
         menu.addAction(self._manager._metadata_paste_steps_action)
-        if self._manager._metadata_full_code_available:
-            self._manager._metadata_copy_full_action.setEnabled(True)
+        if self._manager._metadata_copy_full_action.isVisible():
             menu.addAction(self._manager._metadata_copy_full_action)
         menu.addSeparator()
         menu.addAction(self._manager._metadata_delete_step_action)
@@ -1558,19 +1491,32 @@ class _DetailsPanelController:
         menu.exec(viewport.mapToGlobal(pos))
 
     def _copy_selected_derivation_code(self) -> None:
-        code = self._manager._selected_derivation_code()
+        try:
+            scopes = self._selected_derivation_scopes(portable=True)
+            if not scopes:
+                return
+            code = self._selection_code(scopes)
+        except ReplayGraphError as exc:
+            self._manager._provenance_edit_controller._show_unavailable(str(exc))
+            return
         if not code:
+            self._manager._provenance_edit_controller._show_unavailable(
+                "Cannot copy all the selected calculations."
+            )
             return
-        payload = self._selected_derivation_step_payload()
-        if payload is None:
-            erlab.interactive.utils.copy_to_clipboard(code)
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
             return
+        if not isinstance(scopes, SelectedSteps):
+            clipboard.setText(code)
+            return
+        payload = CopiedSteps(scopes, self._manager._operations.graph.link_id)
         payload_text = json.dumps(
             {
                 "type": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_TYPE,
                 "version": _PROVENANCE_STEPS_CLIPBOARD_PAYLOAD_VERSION,
-                "provenance_spec": payload.spec.model_dump(mode="json"),
-                "source_manager_id": payload.source_manager_id,
+                "selection": payload.spec.model_dump(mode="json"),
+                "source_graph_id": payload.source_graph_id,
             },
             separators=(",", ":"),
         )
@@ -1579,10 +1525,8 @@ class _DetailsPanelController:
             _PROVENANCE_STEPS_CLIPBOARD_MIME, payload_text.encode("utf-8")
         )
         mime_data.setText(code)
-        clipboard = QtWidgets.QApplication.clipboard()
-        if clipboard is None:
-            return
         clipboard.setMimeData(mime_data)
+        self._manager._sigStepsCopied.emit(payload)
 
     def _paste_provenance_steps_from_clipboard(self) -> None:
         clipboard = QtWidgets.QApplication.clipboard()
@@ -1596,7 +1540,7 @@ class _DetailsPanelController:
             return
         self._manager._provenance_edit_controller.paste_steps(
             payload.spec,
-            source_manager_id=payload.source_manager_id,
+            source_graph_id=payload.source_graph_id,
         )
 
     def _unavailable_replay_code_details(
@@ -1609,9 +1553,11 @@ class _DetailsPanelController:
         rows = self._flatten_derivation_rows(
             self._current_derivation_display_rows(node)
         )
-        for row in rows[1:]:
+        for row in rows:
             entry = row.entry
-            if entry.code is not None:
+            if entry.code is not None or (
+                row.replay_ref and row.replay_ref.kind == "start"
+            ):
                 continue
             label = " ".join(entry.label.split())
             if label in replayable_input_labels:
@@ -1638,7 +1584,11 @@ class _DetailsPanelController:
         replayable_labels: set[str] = set()
         for script_input in spec.replay_inputs:
             try:
-                script_inputs_code((script_input,), display=True)
+                script_inputs_code(
+                    (script_input,),
+                    display=True,
+                    input_store=self._manager._provenance_revisions,
+                )
             except ReplayGraphError:
                 continue
             replayable_labels.add(
@@ -1697,67 +1647,101 @@ class _DetailsPanelController:
         )
         dialog.exec()
 
+    def _checkpoint_name(self, key: str, reserved: set[str]) -> str | None:
+        record = self._manager._provenance_revisions.get(key)
+        source = (
+            None
+            if record is None or record.source_owner_uid is None
+            else self._manager._tool_graph.nodes.get(record.source_owner_uid)
+        )
+
+        def available_name(value: str) -> str | None:
+            try:
+                normalized = _notebook_name(value)
+            except (ValueError, ReplayGraphError):
+                return None
+            return normalized if normalized not in reserved else None
+
+        suggested = available_name(source.name) if source is not None else None
+        if isinstance(source, _ImageToolWrapper) and source.watched:
+            suggested = None
+        if suggested is None:
+            suggested = "source"
+            suffix = 1
+            while suggested in reserved:
+                suffix += 1
+                suggested = f"source_{suffix}"
+        if self._manager._provenance_revisions.can_resolve(key):
+            hint = "Use the variable that holds the recorded input in your notebook."
+        else:
+            hint = (
+                "The standalone result did not include this input. "
+                "Supply the original array in your notebook."
+            )
+        label = source.display_text if source is not None else "the recorded input"
+        while True:
+            name, accepted = QtWidgets.QInputDialog.getText(
+                self._manager,
+                "Copy Full Code",
+                f"Notebook variable for {label}. {hint}",
+                text=suggested,
+            )
+            if not accepted:
+                return None
+            if (normalized := available_name(name)) is not None:
+                return normalized
+            QtWidgets.QMessageBox.warning(
+                self._manager,
+                "Variable Name",
+                "Choose a distinct Python variable name.",
+            )
+
     def _copy_full_derivation_code(self) -> None:
         node = (
             None
             if self._manager._metadata_node_uid is None
             else self._manager._tool_graph.nodes.get(self._manager._metadata_node_uid)
         )
-        if node is None or not self._manager._metadata_full_code_available:
+        if node is None or not self._manager._metadata_copy_full_action.isVisible():
             return
-        compiled = node._derivation_replay_graph()
-        if compiled is None:
-            self._show_unavailable_replay_code_dialog(node)
-            return
-        graph, output_name = compiled
-        source_input_keys = graph.required_input_keys("data")
-        if len(source_input_keys) > 1:
-            self._show_unavailable_replay_code_dialog(node)
-            return
-        input_name_overrides: dict[str, str] = {}
-        load_code: str | None = None
-        if source_input_keys:
-            source_input_key = source_input_keys[0]
-            source_input_node = next(
-                graph_node
-                for graph_node in graph.nodes
-                if graph_node.key == source_input_key
-            )
-            source_name: str | None = None
-            if source_input_node.kind == "caller_input":
-                input_name = typing.cast("str", source_input_node.payload["name"])
-                current = node
-                while True:
-                    if (
-                        isinstance(current, _ImageToolWrapper)
-                        and current.watched
-                        and current._watched_varname == input_name
-                    ):
-                        source_name = input_name
-                        break
-                    if current.parent_uid is None or current.provenance_spec is None:
-                        break
-                    current = self._manager._parent_node(current)
-            if source_name is None:
-                load_source = self._manager._load_source_for_replay(node)
-                if load_source is None:
-                    source_name = self._manager._prompt_replay_input_name(node)
-                    if source_name is None:
-                        return
-                else:
-                    source_name, load_code = load_source
-            input_name_overrides[source_input_key] = source_name
+        native = self._manager._operations.graph
+        # A tool may export more than the preview shared by its outputs.
+        tool = node.tool_window
+        if native.watch(node.uid) is not None:
+            self._manager._operations.observe_source(node, capture_delayed=True)
+        preview = (tool is None or tool._COPY_GRAPH_PREVIEW) and (
+            native.has_recorded_derivation(node.uid)
+            or native.watch(node.uid) is not None
+        )
+
+        def source() -> tuple[str, str | None] | None:
+            if (load := self._load_source_for_replay(node)) is not None:
+                return load
+            name = self._manager._prompt_replay_input_name(node)
+            return None if name is None else (name, None)
+
         try:
-            code = emit_replay_code(
-                graph,
-                output_name=output_name,
-                input_name_overrides=input_name_overrides,
-            )
-        except ReplayGraphError:
-            self._show_unavailable_replay_code_dialog(node)
+            if preview:
+                code = recorded_code(
+                    native,
+                    node.uid,
+                    self._manager._operations.output_name(node.uid),
+                    self._checkpoint_name,
+                )
+            else:
+                compiled = node._derivation_replay_graph()
+                if compiled is None:
+                    self._show_unavailable_replay_code_dialog(node)
+                    return
+                code = exported_program_code(
+                    native, *compiled, self._checkpoint_name, source
+                )
+        except (OSError, ReplayGraphError) as exc:
+            if isinstance(exc, ReplayGraphError) and not preview:
+                self._show_unavailable_replay_code_dialog(node)
+            else:
+                QtWidgets.QMessageBox.warning(self._manager, "Copy Full Code", str(exc))
             return
-        if load_code is not None:
-            code = "\n\n".join(part for part in (load_code, code) if part)
         if code:
             erlab.interactive.utils.copy_to_clipboard(code)
 
@@ -1768,10 +1752,21 @@ class _DetailsPanelController:
 
     def _activate_selected_derivation_step(self) -> None:
         target_rows = self._manager._selected_derivation_target_rows()
-        editable, _reason = self._manager._provenance_edit_controller.can_edit_rows(
-            target_rows
-        )
-        if editable:
+        editor = self._manager._provenance_edit_controller
+        if len(target_rows) == 1:
+            row = target_rows[0][1]
+            if not row.on_primary_chain or row.recorded_input is not None:
+                item = self._manager.metadata_derivation_list.currentItem()
+                while item is not None:
+                    source = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
+                    if source.recorded_input is not None:
+                        if (uid := editor.current_input_owner(source)) is not None:
+                            self._manager.reveal_nodes((uid,))
+                        elif editor.can_open_input_row(source)[0]:
+                            editor.open_input_row(source)
+                        return
+                    item = item.parent()
+        if editor.can_edit_rows(target_rows)[0]:
             self._manager._edit_selected_derivation_step()
 
     def _revert_selected_derivation_step(self) -> None:
@@ -2005,10 +2000,7 @@ class _DetailsPanelController:
         selection_children = self._manager._selected_tool_uids()
         imagetool_targets = self._manager._selected_imagetool_targets()
         promotable_child_uid = self._manager._selected_promotable_child_imagetool_uid()
-        source_update_child_uid = self._manager._selected_source_update_child_uid()
-        reload_candidates = (
-            self._manager._lineage_controller._selected_reload_candidates()
-        )
+        source_update_uid = self._manager._selected_source_update_uid()
 
         selection_watched: list[int] = []
         selection_offloadable: list[int | str] = []
@@ -2060,13 +2052,23 @@ class _DetailsPanelController:
         )
         self._manager.store_action.setEnabled(bool(imagetool_targets))
 
-        reload_relevant = reload_candidates is not None
-        self._manager.reload_action.setVisible(reload_relevant)
-        self._manager.reload_action.setEnabled(reload_relevant)
-        reload_tooltip = "Reload selected data from its saved files, parent, or inputs"
-        if reload_candidates is not None and reload_candidates[2] is not None:
-            reload_tooltip = reload_candidates[2]
-        self._manager.reload_action.setToolTip(reload_tooltip)
+        targets = (*imagetool_targets, *selection_children)
+        reload_action = self._manager.reload_action
+        paths = (
+            self._manager._operations.graph.reload_preview(
+                tuple(self._manager._node_for_target(target).uid for target in targets)
+            )
+            if not self._manager._selected_figure_uids()
+            else ()
+        )
+        reload_relevant = bool(paths) and all(paths)
+        reload_action.setVisible(reload_relevant)
+        reload_action.setEnabled(reload_relevant)
+        if reload_relevant:
+            tooltip = "Reread the source files and update the selected results"
+            if len(paths) == 1:
+                tooltip += f"\n{paths[0]}"
+            reload_action.setToolTip(tooltip)
         self._manager.unwatch_action.setVisible(
             bool(imagetool_targets)
             and len(selection_watched) == len(imagetool_targets)
@@ -2076,12 +2078,15 @@ class _DetailsPanelController:
                 for s in imagetool_targets
             )
         )
-        self._manager.source_update_action.setVisible(
-            source_update_child_uid is not None
+        self._manager.source_update_action.setText(
+            "Update…"
+            if source_update_uid is not None
+            and self._manager._operations.graph.source_state(source_update_uid)
+            != "fresh"
+            else "Automatic Updates…"
         )
-        self._manager.source_update_action.setEnabled(
-            source_update_child_uid is not None
-        )
+        self._manager.source_update_action.setVisible(source_update_uid is not None)
+        self._manager.source_update_action.setEnabled(source_update_uid is not None)
         self._update_note_actions()
 
         if not imagetool_targets or selection_children:

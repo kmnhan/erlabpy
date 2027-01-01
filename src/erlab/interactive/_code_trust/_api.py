@@ -6,27 +6,20 @@ import dataclasses
 import json
 import typing
 
-from erlab.interactive._code_trust._core import (
+from erlab._code_trust import (
     CodeTrustEntry,
     CodeTrustEntrySource,
     CodeTrustManifest,
     CodeTrustReason,
+    _ExecutionCapability,
+    create_entry,
+    execution_capability_allows,
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
 
     _T = typing.TypeVar("_T")
-
-
-def create_entry(
-    feature: str,
-    location: str,
-    code: str,
-    context: Mapping[str, typing.Any] | None = None,
-) -> CodeTrustEntry:
-    """Create one validated executable-content entry."""
-    return CodeTrustEntry(feature, location, code, {} if context is None else context)
 
 
 def create_manifest(
@@ -149,13 +142,6 @@ class _DocumentTrust:
     execution_identities: frozenset[bytes]
     document_identities: frozenset[bytes]
     local_document_identities: frozenset[bytes]
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class _ExecutionCapability:
-    """Opaque allow-list of exact executable-content identities."""
-
-    execution_identities: frozenset[bytes]
 
 
 def _document_trust(
@@ -562,22 +548,6 @@ def commit_local_edit_trust(
     if document_manifest is not None:
         committed = bind_document_trust_manifest(committed, document_manifest)
     return committed
-
-
-def execution_capability_allows(
-    capability: object | None,
-    entries: CodeTrustEntrySource,
-) -> bool:
-    """Return whether a capability allows all supplied exact content identities."""
-    resolved_entries = tuple(entries() if callable(entries) else entries)
-    if not resolved_entries:
-        return True
-    if not isinstance(capability, _ExecutionCapability):
-        return False
-    return all(
-        entry.execution_identity() in capability.execution_identities
-        for entry in resolved_entries
-    )
 
 
 def execute_with_capability(

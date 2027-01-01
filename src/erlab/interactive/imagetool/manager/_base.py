@@ -13,12 +13,12 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive._options.core
+from erlab._provenance._files import _serialize_loader_kwargs
 from erlab.interactive import _qt_state
 from erlab.interactive._file_loaders import (
     builtin_file_loader_for_id,
     builtin_file_loader_for_name_filter,
 )
-from erlab.interactive.imagetool._load_source import _serialize_loader_kwargs
 from erlab.interactive.imagetool.manager._dialogs import _NameFilterDialog
 
 if typing.TYPE_CHECKING:
@@ -37,9 +37,6 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._actions import _ActionsController
     from erlab.interactive.imagetool.manager._console import (
         _ImageToolManagerJupyterConsole,
-    )
-    from erlab.interactive.imagetool.manager._dependency import (
-        _ManagerDependencyTracker,
     )
     from erlab.interactive.imagetool.manager._details_panel import (
         _DetailsPanelController,
@@ -79,6 +76,7 @@ if typing.TYPE_CHECKING:
     from erlab.interactive.imagetool.manager._widgets import (
         _HeightForWidthFrame,
         _MetadataDerivationListWidget,
+        _ProvenancePage,
         _SingleImagePreview,
         _StandaloneAppSpec,
         _WarningNotificationHandler,
@@ -177,7 +175,7 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
     metadata_details_widget: _HeightForWidthFrame
     metadata_details_page: QtWidgets.QWidget
     metadata_group: QtWidgets.QFrame
-    metadata_provenance_page: QtWidgets.QWidget
+    metadata_provenance_page: _ProvenancePage
     inspector_tabs: QtWidgets.QTabWidget
     notes_page: QtWidgets.QWidget
     notes_title_label: QtWidgets.QLabel
@@ -217,7 +215,6 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
     _acquisition_context: _AcquisitionContextController
     _bulk_remove_depth: int
     _dask_menu: DaskMenu
-    _dependency_tracker: _ManagerDependencyTracker
     _details_panel: _DetailsPanelController
     _file_handlers: set[_MultiFileHandler]
     _figure_collection: _FigureCollectionController
@@ -237,7 +234,6 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
     _metadata_reorder_steps_action: QtGui.QAction
     _metadata_revert_step_action: QtGui.QAction
     _metadata_detail_labels: dict[str, QtWidgets.QLabel]
-    _metadata_full_code_available: bool
     _metadata_monospace_font: QtGui.QFont
     _metadata_editor: _MetadataEditorController
     _metadata_node_uid: str | None
@@ -494,16 +490,18 @@ class _ImageToolManagerBase(QtWidgets.QMainWindow):
             return None
         return child_imagetool_uids[0]
 
-    def _selected_source_update_child_uid(self) -> str | None:
-        selected_child_uids = self.tree_view.selected_childtool_uids
-        if len(selected_child_uids) != 1 or self.tree_view.selected_imagetool_indices:
+    def _selected_source_update_uid(self) -> str | None:
+        targets: tuple[int | str, ...] = (
+            *self.tree_view.selected_imagetool_indices,
+            *self.tree_view.selected_childtool_uids,
+        )
+        if len(targets) != 1:
             return None
-        uid = selected_child_uids[0]
         try:
-            node = self._child_node(uid)
+            node = self._node_for_target(targets[0])
         except KeyError:
             return None
-        return uid if node.has_source_binding else None
+        return node.uid if node.graph.dependency_status(node.uid) is not None else None
 
     @property
     def _reindex_lock(self) -> threading.Lock:

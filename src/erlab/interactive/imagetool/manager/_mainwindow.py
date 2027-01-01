@@ -17,7 +17,6 @@ from erlab.interactive import _shortcut_sequences
 from erlab.interactive._code_trust._ui import create_code_trust_banner
 from erlab.interactive._dask import DaskMenu
 from erlab.interactive._options.runtime import initialize_plot_defaults
-from erlab.interactive.imagetool._provenance._trust import provenance_code_trust_entries
 from erlab.interactive.imagetool.manager import _desktop
 from erlab.interactive.imagetool.manager import _server as _manager_server
 from erlab.interactive.imagetool.manager._acquisition_context import (
@@ -25,7 +24,6 @@ from erlab.interactive.imagetool.manager._acquisition_context import (
 )
 from erlab.interactive.imagetool.manager._actions import _ActionsController
 from erlab.interactive.imagetool.manager._base import _ImageToolManagerBase
-from erlab.interactive.imagetool.manager._dependency import _ManagerDependencyTracker
 from erlab.interactive.imagetool.manager._details_panel import _DetailsPanelController
 from erlab.interactive.imagetool.manager._extensions._controller import (
     _ExtensionController,
@@ -50,6 +48,7 @@ from erlab.interactive.imagetool.manager._metadata_editor import (
 )
 from erlab.interactive.imagetool.manager._modelview import _ImageToolWrapperTreeView
 from erlab.interactive.imagetool.manager._node_change import _ManagedNodeChange
+from erlab.interactive.imagetool.manager._operation_graph import _ManagedOperations
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _ProvenanceEditController,
 )
@@ -59,7 +58,6 @@ from erlab.interactive.imagetool.manager._registry import (
     reserve_manager_record,
     unregister_manager_record,
 )
-from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 from erlab.interactive.imagetool.manager._tool_graph import _ManagerToolGraph
 from erlab.interactive.imagetool.manager._widgets import (
     _LINKER_COLORS,
@@ -67,7 +65,7 @@ from erlab.interactive.imagetool.manager._widgets import (
     _ApplicationQuitFilter,
     _ElidedValueLabel,
     _HeightForWidthFrame,
-    _MetadataDerivationListWidget,
+    _ProvenancePage,
     _SingleImagePreview,
     _StandaloneAppSpec,
     _WarningEmitter,
@@ -76,9 +74,6 @@ from erlab.interactive.imagetool.manager._widgets import (
 )
 from erlab.interactive.imagetool.manager._workspace._controller import (
     _WorkspaceController,
-)
-from erlab.interactive.imagetool.manager._workspace._revisions import (
-    retained_revision_ids,
 )
 from erlab.interactive.imagetool.manager._workspace._state import _ManagerWorkspaceState
 from erlab.interactive.imagetool.manager._wrapper import (
@@ -103,39 +98,33 @@ if typing.TYPE_CHECKING:
     import xarray as xr
 
     import erlab.interactive.imagetool.manager._workspace._saving as workspace_saving
+    from erlab._provenance._files import _LoadSourceDetails
+    from erlab._provenance._graph import DependencyStatus
+    from erlab._provenance._model import (
+        ScriptInput,
+        ScriptInputDataRole,
+        ToolProvenanceSpec,
+        _ProvenanceDisplayRow,
+    )
+    from erlab._provenance._operations import ImageToolSelectionSourceBinding
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
     from erlab.interactive._figurecomposer import (
         FigureAxesSelectionState,
         FigureOperationState,
     )
-    from erlab.interactive.imagetool._load_source import _LoadSourceDetails
     from erlab.interactive.imagetool._mainwindow import ImageTool
-    from erlab.interactive.imagetool._provenance._graph import ResolvedReplayInput
-    from erlab.interactive.imagetool._provenance._model import (
-        ScriptInput,
-        ScriptInputDataRole,
-        ToolProvenanceOperation,
-        ToolProvenanceSpec,
-        _ProvenanceDisplayRow,
-    )
-    from erlab.interactive.imagetool._provenance._operations import (
-        ImageToolSelectionSourceBinding,
-    )
-    from erlab.interactive.imagetool.manager._dependency import _DependencyStatus
     from erlab.interactive.imagetool.manager._server import (
         _ManagerServer,
         _WatcherServer,
     )
-    from erlab.interactive.imagetool.manager._widgets import (
-        _ProvenanceReplayResult,
-        _WorkspaceDocumentAccess,
-    )
+    from erlab.interactive.imagetool.manager._widgets import _WorkspaceDocumentAccess
     from erlab.interactive.imagetool.manager._wrapper import _MetadataField
     from erlab.interactive.imagetool.viewer import ImageSlicerArea
 
 logger = logging.getLogger(__name__)
 
 _NOTE_COMMIT_DELAY_MS = 400
-_DEFERRED_NODE_CHANGES = _ManagedNodeChange.PROVENANCE | _ManagedNodeChange.INFO
+_DEFERRED_NODE_CHANGES = _ManagedNodeChange.PROVENANCE_DISPLAY | _ManagedNodeChange.INFO
 
 
 class _NotesPlainTextEdit(QtWidgets.QPlainTextEdit):
@@ -232,8 +221,9 @@ class ImageToolManager(_ImageToolManagerBase):
     _sigCloseResolved = QtCore.Signal(bool)  #: Emitted when a close request finishes.
     _sigReloadLinkers = QtCore.Signal()  #: Emitted when linker state needs refreshing
 
+    _sigStepsCopied = QtCore.Signal(object)
     _sigDataReplaced = QtCore.Signal()  #: :meta private:
-    # Signal emitted when data is replaced in the manager, for testing purposes.
+    # Source selectors use this signal to refresh their choices after replacement.
 
     _sigReplyData = QtCore.Signal(object)  #: :meta private:
     # Signal emitted to reply data requests.
@@ -263,9 +253,9 @@ class ImageToolManager(_ImageToolManagerBase):
         self._tool_graph = _ManagerToolGraph(self._handle_tool_graph_node_changed)
         self._workspace_link_color_indices: dict[str, int] = {}
         self._workspace_link_color_cache_dirty = True
-        self._dependency_tracker = _ManagerDependencyTracker(self._tool_graph)
         # This map is the single coalescing boundary for expensive node-derived work.
         self._pending_node_changes: dict[str, _ManagedNodeChange] = {}
+        self._operations = _ManagedOperations(self)
         self._lineage_controller = _LineageController(self)
         self._provenance_edit_controller = _ProvenanceEditController(self)
         self._details_panel = _DetailsPanelController(self)
@@ -307,7 +297,6 @@ class ImageToolManager(_ImageToolManagerBase):
         )
 
         self._workspace_state = _ManagerWorkspaceState()
-        self._provenance_revisions = _ProvenanceRevisionStore()
         self._interaction_gate = _ManagerInteractionGate(self)
         self._interaction_gate.register_window(self)
         self._retired_windows: dict[int, QtWidgets.QWidget] = {}
@@ -385,6 +374,7 @@ class ImageToolManager(_ImageToolManagerBase):
         self._deferred_workspace_source_controls_refresh = False
         self._deferred_workspace_gallery_icon_uids: set[str] = set()
         self._deferred_workspace_actions_refresh = False
+        self._deferred_workspace_trust_refresh = False
 
         # Store progress bar widgets
         self._progress_bars: dict[int, QtWidgets.QProgressDialog] = {}
@@ -633,15 +623,14 @@ class ImageToolManager(_ImageToolManagerBase):
         )
         self.new_figure_action.setIcon(QtGui.QIcon.fromTheme("document-new"))
 
-        self.reload_action = QtWidgets.QAction("Reload Data", self)
+        self.reload_action = QtWidgets.QAction("Reload from disk…", self)
         self.reload_action.setObjectName("manager_reload_data_action")
-        self.reload_action.triggered.connect(self.reload_selected)
+        self.reload_action.triggered.connect(
+            self._lineage_controller.request_disk_reload
+        )
         self.reload_action.setShortcut(_shortcut_sequences.MANAGER_RELOAD_DATA)
         self.reload_action.setShortcutContext(
             QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut
-        )
-        self.reload_action.setToolTip(
-            "Reload selected data from its saved files, parent, or inputs"
         )
         self.reload_action.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
         self.reload_action.setVisible(False)
@@ -970,37 +959,8 @@ class ImageToolManager(_ImageToolManagerBase):
             QtGui.QFontDatabase.SystemFont.FixedFont
         )
 
-        self.metadata_provenance_page = QtWidgets.QWidget(self.inspector_tabs)
-        self.metadata_provenance_page.setObjectName("managerProvenancePage")
-        metadata_provenance_page_layout = QtWidgets.QVBoxLayout(
-            self.metadata_provenance_page
-        )
-        metadata_provenance_page_layout.setContentsMargins(0, 0, 0, 0)
-        metadata_provenance_page_layout.setSpacing(0)
-
-        self.metadata_derivation_list = _MetadataDerivationListWidget(
-            self.metadata_provenance_page
-        )
-        self.metadata_derivation_list.setObjectName("metadata_derivation_list")
-        self.metadata_derivation_list.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Preferred,
-            QtWidgets.QSizePolicy.Policy.Expanding,
-        )
-        self.metadata_derivation_list.setSelectionMode(
-            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
-        )
-        self.metadata_derivation_list.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        self.metadata_derivation_list.setHorizontalScrollBarPolicy(
-            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.metadata_derivation_list.setVerticalScrollMode(
-            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
-        )
-        self.metadata_derivation_list.setTextElideMode(
-            QtCore.Qt.TextElideMode.ElideRight
-        )
-        self.metadata_derivation_list.setUniformItemSizes(True)
-        self.metadata_derivation_list.setAlternatingRowColors(False)
+        self.metadata_provenance_page = _ProvenancePage(self.inspector_tabs)
+        self.metadata_derivation_list = self.metadata_provenance_page.steps
         self.metadata_derivation_list.copy_requested.connect(
             self._copy_selected_derivation_code
         )
@@ -1014,7 +974,15 @@ class ImageToolManager(_ImageToolManagerBase):
             self._activate_selected_derivation_step
         )
         self.metadata_derivation_list.setVisible(False)
-        metadata_provenance_page_layout.addWidget(self.metadata_derivation_list, 1)
+        self.metadata_provenance_page.auto_check.toggled.connect(
+            self._details_panel._set_graph_auto
+        )
+        self.metadata_provenance_page.update_button.clicked.connect(
+            self._details_panel._update_result
+        )
+        self.metadata_provenance_page.sources.linkActivated.connect(
+            self._details_panel._reveal_source
+        )
 
         self.notes_page = QtWidgets.QWidget(self.inspector_tabs)
         self.notes_page.setObjectName("managerNotesPage")
@@ -1065,6 +1033,9 @@ class ImageToolManager(_ImageToolManagerBase):
         self.inspector_tabs.addTab(self.metadata_provenance_page, "Provenance")
         self.inspector_tabs.addTab(self.notes_page, "Notes")
         self.right_splitter.addWidget(self.metadata_group)
+        self.metadata_provenance_page.fit_timer.timeout.connect(
+            self._details_panel._fit_provenance_page
+        )
         self.right_splitter.setStretchFactor(0, 2)
         self.right_splitter.setStretchFactor(1, 1)
         self.right_splitter.setStretchFactor(2, 1)
@@ -1078,7 +1049,6 @@ class ImageToolManager(_ImageToolManagerBase):
         self._recent_directory: str | None = None
         self._recent_loader_kwargs_by_filter: dict[str, dict[str, typing.Any]] = {}
         self._recent_loader_extensions_by_filter: dict[str, dict[str, typing.Any]] = {}
-        self._metadata_full_code_available = False
         self._metadata_node_uid: str | None = None
         self._notes_node_uid: str | None = None
         self._updating_note_editor = False
@@ -1105,6 +1075,12 @@ class ImageToolManager(_ImageToolManagerBase):
         self._metadata_copy_full_action.triggered.connect(
             self._copy_full_derivation_code
         )
+        self._metadata_copy_full_action.setVisible(False)
+        # A tool can supply its export on demand, before the first row exists.
+        self.metadata_provenance_page.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.ActionsContextMenu
+        )
+        self.metadata_provenance_page.addAction(self._metadata_copy_full_action)
         self._metadata_paste_steps_action = QtGui.QAction("Paste", self)
         self._metadata_paste_steps_action.setObjectName(
             "manager_paste_provenance_steps_action"
@@ -1364,6 +1340,10 @@ class ImageToolManager(_ImageToolManagerBase):
                 )
 
     @property
+    def _provenance_revisions(self) -> _ProvenanceRevisionStore:
+        return self._operations.revisions
+
+    @property
     def ntools(self) -> int:
         """Number of ImageTool windows being handled by the manager."""
         return self._tool_graph.ntools
@@ -1377,63 +1357,66 @@ class ImageToolManager(_ImageToolManagerBase):
         return self._tool_graph.next_uid(preferred)
 
     def _register_root_wrapper(self, wrapper: _ImageToolWrapper) -> None:
+        if (
+            wrapper._watched_connected
+            and wrapper._watched_varname is not None
+            and wrapper._watched_uid is not None
+        ):
+            wrapper.graph.receive_watch(
+                wrapper.incoming_watch(
+                    wrapper._watched_varname,
+                    wrapper._watched_uid,
+                )
+            )
+        self._operations.observe_source(wrapper)
         self._tool_graph.register_root(wrapper)
-        self._dependency_tracker.note_uid(wrapper.uid)
-        self._queue_managed_node_change(
-            wrapper.uid,
-            _ManagedNodeChange.DEPENDENCY_INDEX,
-        )
+        self._operations.register_inputs(wrapper)
         if wrapper.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
 
     def _register_child_node(self, node: _ManagedWindowNode) -> None:
+        if node.is_imagetool:
+            self._operations.observe_source(node)
         self._tool_graph.register_child(node)
-        self._dependency_tracker.note_uid(node.uid)
-        self._queue_managed_node_change(
-            node.uid,
-            _ManagedNodeChange.DEPENDENCY_INDEX,
-        )
+        node._sync_input_readers()
+        self._operations.register_inputs(node)
         if node.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
-        if node.tool_window is not None:
-            node.tool_window._refresh_reload_data_action()
 
     def _register_figure_node(self, node: _ManagedWindowNode) -> None:
         self._tool_graph.register_figure(node)
-        self._dependency_tracker.note_uid(node.uid)
-        self._queue_managed_node_change(
-            node.uid,
-            _ManagedNodeChange.DEPENDENCY_INDEX,
-        )
+        self._operations.register_inputs(node)
         if node.workspace_link_key is not None:
             self._invalidate_workspace_link_color_cache()
-        if node.tool_window is not None:
-            node.tool_window._refresh_reload_data_action()
 
     def _ensure_accepting_windows(self) -> None:
         """Reject new manager-owned windows after manager close starts."""
         if self._workspace_state.closing_document:
             raise RuntimeError("ImageTool manager is closing")
 
-    def _unregister_node(
-        self,
-        uid: str,
-        *,
-        refresh_dependents: bool = True,
-    ) -> None:
+    def _unregister_node_view(
+        self, uid: str
+    ) -> _ImageToolWrapper | _ManagedWindowNode | None:
+        """Unregister the wrapper. The caller handles the calculation lifetime."""
         node = self._tool_graph.unregister_node(uid)
+        if node is not None:
+            if node.workspace_link_key is not None:
+                self._invalidate_workspace_link_color_cache()
+            self._cancel_managed_node_change(uid)
+        return node
+
+    def _unregister_node(self, uid: str) -> None:
+        node = self._unregister_node_view(uid)
         if node is None:
             return
-        if node.workspace_link_key is not None:
-            self._invalidate_workspace_link_color_cache()
-        self._cancel_managed_node_change(uid)
-        self._dependency_tracker.clear_uid(uid)
-        if refresh_dependents and not self._workspace_state.closing_document:
+        self._operations.graph.retain_inputs(node, ())
+        self._operations.removed(uid)
+        if not self._workspace_state.closing_document:
             self._refresh_dependency_dependents(uid)
             self._figure_workflows._refresh_figure_source_controls()
         node._workspace_sources.clear()
-        if refresh_dependents and self._workspace_state.loading_depth == 0:
-            self._provenance_revisions.discard_unreachable(retained_revision_ids(self))
+        if self._workspace_state.loading_depth == 0:
+            self._workspace_controller._discard_unreachable_provenance_revisions()
 
     def _iter_descendant_uids(self, uid: str) -> list[str]:
         return self._tool_graph.descendant_uids(uid)
@@ -1447,7 +1430,7 @@ class ImageToolManager(_ImageToolManagerBase):
             if node is not None:
                 self._set_node_window_modified(node_uid, False)
                 self._mark_workspace_dirty(
-                    removed=node.display_text, structure="Removed window"
+                    uid=node_uid, removed=node.display_text, structure="Removed window"
                 )
 
     def _prepare_managed_nodes_for_close(self, uids: Iterable[str]) -> bool:
@@ -1591,12 +1574,6 @@ class ImageToolManager(_ImageToolManagerBase):
     def _create_empty_figure_from_action(self) -> None:
         self.create_empty_figure()
 
-    def _choose_figure_append_target(
-        self, operation: FigureOperationState | None
-    ) -> tuple[str, FigureAxesSelectionState] | None:
-        """Choose the destination figure and axes for an external tool workflow."""
-        return self._figure_workflows._prompt_append_figure_target(operation)
-
     def _configure_figure_tool(
         self,
         node: _ManagedWindowNode,
@@ -1725,10 +1702,11 @@ class ImageToolManager(_ImageToolManagerBase):
             if update_view:
                 self.tree_view.imagetool_removed(index)
 
+            self._operations.graph.retain_inputs(wrapper, ())
             self._tool_graph.unregister_root(index)
+            self._operations.removed(wrapper.uid)
             removed_uids.add(wrapper.uid)
             self._cancel_managed_node_change(wrapper.uid)
-            self._dependency_tracker.clear_uid(wrapper.uid)
             if wrapper.workspace_link_key is not None:
                 self._invalidate_workspace_link_color_cache()
             if not self._workspace_state.closing_document:
@@ -1737,9 +1715,7 @@ class ImageToolManager(_ImageToolManagerBase):
                 self._figure_workflows._refresh_figure_source_controls()
             wrapper.deleteLater()
             if self._workspace_state.loading_depth == 0:
-                self._provenance_revisions.discard_unreachable(
-                    retained_revision_ids(self)
-                )
+                self._workspace_controller._discard_unreachable_provenance_revisions()
             return True
 
     @QtCore.Slot(int)
@@ -1997,11 +1973,6 @@ class ImageToolManager(_ImageToolManagerBase):
     ) -> None:
         self._details_panel._show_load_source_details(details, node_uid=node_uid)
 
-    def _load_source_for_replay(
-        self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> tuple[str, str] | None:
-        return self._details_panel._load_source_for_replay(node)
-
     def _prompt_replay_input_name(
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> str | None:
@@ -2012,9 +1983,6 @@ class ImageToolManager(_ImageToolManagerBase):
 
     def _selected_derivation_items(self) -> list[QtWidgets.QTreeWidgetItem]:
         return self._details_panel._selected_derivation_items()
-
-    def _selected_derivation_code(self) -> str | None:
-        return self._details_panel._selected_derivation_code()
 
     def _selected_derivation_row(
         self,
@@ -2087,20 +2055,24 @@ class ImageToolManager(_ImageToolManagerBase):
     def _schedule_selected_details_refresh(
         self,
         *,
-        changed_uid: str | None = None,
+        changed_uids: set[str] | None = None,
     ) -> None:
         selected = self.tree_view.selectedIndexes()
         if not selected:
             return
-        if changed_uid is not None and all(
+        if changed_uids is not None and all(
             (
                 pointer
                 if isinstance(pointer := index.internalPointer(), str)
                 else pointer.uid
             )
-            != changed_uid
+            not in changed_uids
             for index in selected
         ):
+            return
+        if self._workspace_ui_refresh_defer_depth:
+            # A history edit flushes the selection once, after all rows commit.
+            self._update_info()
             return
         if len(selected) != 1:
             self._queue_idle_work(
@@ -2119,8 +2091,6 @@ class ImageToolManager(_ImageToolManagerBase):
     ) -> None:
         if self._workspace_state.closing_document and self._bulk_remove_depth > 0:
             return
-        if uid is not None and change & _ManagedNodeChange.DEPENDENCY_INDEX:
-            self._dependency_tracker.invalidate_uid(uid)
         deferred_change = change & _DEFERRED_NODE_CHANGES
         if uid is not None and deferred_change:
             self._queue_managed_node_change(uid, deferred_change)
@@ -2145,7 +2115,7 @@ class ImageToolManager(_ImageToolManagerBase):
         if presentation_changed:
             self._schedule_details_refresh(uid)
             if self._metadata_node_uid is None:
-                self._schedule_selected_details_refresh(changed_uid=uid)
+                self._schedule_selected_details_refresh(changed_uids={uid})
         if change & _ManagedNodeChange.DEPENDENTS:
             self._refresh_dependency_dependents(uid)
 
@@ -2239,13 +2209,6 @@ class ImageToolManager(_ImageToolManagerBase):
         if self._retired_windows.get(key) is window:
             self._retired_windows.pop(key)
 
-    def _note_interaction_activity(self) -> None:
-        self._interaction_gate.note_activity()
-
-    @property
-    def _interaction_active(self) -> bool:
-        return self._interaction_gate.is_active
-
     def _queue_idle_work(
         self,
         key: typing.Hashable,
@@ -2278,8 +2241,6 @@ class ImageToolManager(_ImageToolManagerBase):
         change = self._pending_node_changes.pop(uid, _ManagedNodeChange.NONE)
         if uid not in self._tool_graph.nodes:
             return
-        if change & _ManagedNodeChange.DEPENDENCY_INDEX:
-            self._dependency_tracker.refs_for_uid(uid)
         if change & _ManagedNodeChange.INFO:
             self._figure_collection.update_gallery_icon(uid)
         if change & _ManagedNodeChange.PROVENANCE_DISPLAY and not self._is_figure_uid(
@@ -2477,7 +2438,7 @@ class ImageToolManager(_ImageToolManagerBase):
 
     def _pending_workspace_info(
         self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, str | None]:
         return self._workspace_controller.loading.pending._pending_workspace_info(node)
 
     def _pending_workspace_imagetool_preview_image(
@@ -2543,48 +2504,6 @@ class ImageToolManager(_ImageToolManagerBase):
             source, manual_limits
         )
 
-    def _finish_workspace_file_load(self, loaded: bool) -> bool:
-        return self._workspace_controller.loading._finish_workspace_file_load(loaded)
-
-    def _from_datatree(
-        self,
-        tree: xr.DataTree,
-        *,
-        replace: bool = False,
-        mark_dirty: bool = True,
-        select: bool = True,
-        workspace_file_path: str | os.PathLike[str] | None = None,
-        profiler: typing.Any | None = None,
-    ) -> bool:
-        return self._workspace_controller.loading._from_datatree(
-            tree,
-            replace=replace,
-            mark_dirty=mark_dirty,
-            select=select,
-            workspace_file_path=workspace_file_path,
-            profiler=profiler,
-        )
-
-    def _is_datatree_workspace(self, tree: xr.DataTree) -> bool:
-        return self._workspace_controller.loading._is_datatree_workspace(tree)
-
-    def _associate_loaded_workspace_file(
-        self,
-        fname: str | os.PathLike[str],
-        schema_version: int,
-        *,
-        native: bool = True,
-        workspace_access: _WorkspaceDocumentAccess | None = None,
-        rebind_data: bool = True,
-    ) -> None:
-        self._workspace_controller._associate_loaded_workspace_file(
-            fname,
-            schema_version,
-            native=native,
-            workspace_access=workspace_access,
-            rebind_data=rebind_data,
-        )
-
     def offload_to_workspace(
         self, targets: Iterable[int | str], *, native: bool = True
     ) -> bool:
@@ -2614,8 +2533,8 @@ class ImageToolManager(_ImageToolManagerBase):
     def open(self, *, native: bool = True) -> None:
         self._data_ingress.open(native=native)
 
-    def dependency_status_for_uid(self, uid: str) -> _DependencyStatus | None:
-        return self._lineage_controller.dependency_status_for_uid(uid)
+    def dependency_status_for_uid(self, uid: str) -> DependencyStatus | None:
+        return self._operations.graph.dependency_status(uid)
 
     def dependency_status_label_for_uid(self, uid: str) -> str | None:
         return self._lineage_controller.dependency_status_label_for_uid(uid)
@@ -2643,12 +2562,9 @@ class ImageToolManager(_ImageToolManagerBase):
         finally:
             self._workspace_ui_refresh_defer_depth -= 1
             if self._workspace_ui_refresh_defer_depth == 0:
-                active_exception = sys.exc_info()[0] is not None
                 try:
                     self._flush_deferred_workspace_ui_refreshes()
                 except Exception:
-                    if not active_exception:
-                        raise
                     logger.exception("Failed to flush deferred workspace UI refreshes")
 
     def _flush_deferred_workspace_ui_refreshes(self) -> None:
@@ -2660,6 +2576,7 @@ class ImageToolManager(_ImageToolManagerBase):
         source_controls = self._deferred_workspace_source_controls_refresh
         gallery_icon_uids = sorted(self._deferred_workspace_gallery_icon_uids)
         actions_refresh = self._deferred_workspace_actions_refresh
+        trust_refresh = self._deferred_workspace_trust_refresh
 
         self._deferred_workspace_figures_refresh = False
         self._deferred_workspace_figure_select_uid = None
@@ -2669,7 +2586,11 @@ class ImageToolManager(_ImageToolManagerBase):
         self._deferred_workspace_source_controls_refresh = False
         self._deferred_workspace_gallery_icon_uids.clear()
         self._deferred_workspace_actions_refresh = False
+        self._deferred_workspace_trust_refresh = False
 
+        if trust_refresh:
+            self._workspace_controller._refresh_code_trust_ui()
+            self._workspace_controller._notify_code_trust_changed()
         if figure_refresh:
             self._figure_collection.sync(
                 select_uid=figure_select_uid,
@@ -2705,162 +2626,8 @@ class ImageToolManager(_ImageToolManagerBase):
             data_role=data_role,
         )
 
-    def _multi_input_script_provenance(
-        self,
-        input_targets: Iterable[int | str],
-        *,
-        operation_label: str,
-        operation_code: str,
-        active_name: str = "derived",
-        start_label: str = "Run ImageTool manager action",
-        detached_input_uid: str | None = None,
-        data_role: ScriptInputDataRole = "displayed",
-        input_names: Sequence[str] | None = None,
-        uses_implicit_framework_imports: bool = False,
-    ) -> ToolProvenanceSpec:
-        return self._lineage_controller._multi_input_script_provenance(
-            input_targets,
-            operation_label=operation_label,
-            operation_code=operation_code,
-            active_name=active_name,
-            start_label=start_label,
-            detached_input_uid=detached_input_uid,
-            data_role=data_role,
-            input_names=input_names,
-            uses_implicit_framework_imports=uses_implicit_framework_imports,
-        )
-
-    def _multi_input_operation_provenance(
-        self,
-        input_targets: Iterable[int | str],
-        *,
-        operation: ToolProvenanceOperation,
-        active_name: str,
-        start_label: str,
-        detached_input_uid: str | None = None,
-        data_role: ScriptInputDataRole = "displayed",
-        input_names: Sequence[str] | None = None,
-        primary_input: str,
-        input_bindings: Mapping[str, str] | None = None,
-    ) -> ToolProvenanceSpec:
-        return self._lineage_controller._multi_input_operation_provenance(
-            input_targets,
-            operation=operation,
-            active_name=active_name,
-            start_label=start_label,
-            detached_input_uid=detached_input_uid,
-            data_role=data_role,
-            input_names=input_names,
-            primary_input=primary_input,
-            input_bindings=input_bindings,
-        )
-
-    def _show_multi_input_script_result(
-        self,
-        data: xr.DataArray,
-        input_targets: Iterable[int | str],
-        *,
-        operation_label: str,
-        operation_code: str,
-        data_role: ScriptInputDataRole = "displayed",
-    ) -> int | None:
-        return self._lineage_controller._show_multi_input_script_result(
-            data,
-            input_targets,
-            operation_label=operation_label,
-            operation_code=operation_code,
-            data_role=data_role,
-        )
-
-    def _resolve_live_script_input_for_reload(
-        self,
-        script_input: ScriptInput,
-        *,
-        target_node_uid: str | None = None,
-    ) -> ResolvedReplayInput | None:
-        return self._lineage_controller._resolve_live_script_input_for_reload(
-            script_input,
-            target_node_uid=target_node_uid,
-        )
-
-    def _script_input_unavailable_reason(
-        self,
-        script_input: ScriptInput,
-        *,
-        target_node_uid: str | None = None,
-    ) -> str | None:
-        return self._lineage_controller._script_input_unavailable_reason(
-            script_input,
-            target_node_uid=target_node_uid,
-        )
-
-    def _rebuild_script_provenance(
-        self,
-        spec: ToolProvenanceSpec,
-        *,
-        target_node_uid: str | None = None,
-        authorization: object | None = None,
-    ) -> _ProvenanceReplayResult:
-        return self._lineage_controller._rebuild_script_provenance(
-            spec,
-            target_node_uid=target_node_uid,
-            authorization=authorization,
-        )
-
-    def _authorize_provenance_execution(
-        self,
-        entries: tuple[typing.Any, ...],
-        *,
-        reason: str,
-        raise_on_block: bool = True,
-    ) -> object | None:
-        return self._lineage_controller._authorize_provenance_execution(
-            entries,
-            reason=reason,
-            raise_on_block=raise_on_block,
-        )
-
-    def _apply_provenance(
-        self,
-        spec: ToolProvenanceSpec,
-        data: xr.DataArray,
-        *,
-        reason: str,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        return self._lineage_controller._apply_provenance(
-            spec,
-            data,
-            reason=reason,
-            authorization=authorization,
-        )
-
-    def _node_can_reload_script_inputs(
-        self, node: _ImageToolWrapper | _ManagedWindowNode
-    ) -> bool:
-        return self._lineage_controller._node_can_reload_script_inputs(node)
-
-    def _script_reload_from_slicer_area(
-        self,
-        slicer_area: ImageSlicerArea,
-        *,
-        execute: bool,
-    ) -> bool:
-        return self._lineage_controller._script_reload_from_slicer_area(
-            slicer_area,
-            execute=execute,
-        )
-
     def _reload_unavailable_reason_for_target(self, target: int | str) -> str | None:
         return self._lineage_controller._reload_unavailable_reason_for_target(target)
-
-    def _reload_target_for_child(self, uid: str) -> int | str | None:
-        """Return the reload boundary used by an attached ImageTool."""
-        return self._lineage_controller._reload_target_for_child(uid)
-
-    def _reload_source_chain_for_child(self, uid: str) -> bool:
-        """Reload the source chain requested by an attached ImageTool."""
-        return self._lineage_controller._reload_source_chain_for_child(uid)
 
     def show_selected_source_updates(self) -> None:
         self._lineage_controller.show_selected_source_updates()
@@ -3186,6 +2953,7 @@ class ImageToolManager(_ImageToolManagerBase):
         note: str | bytes | None = None,
     ) -> str:
         self._ensure_accepting_windows()
+        tool._check_manager_attachment(figure=True)
         node = _ManagedWindowNode(
             self,
             self._next_node_uid(uid),
@@ -3225,6 +2993,7 @@ class ImageToolManager(_ImageToolManagerBase):
         source_snapshot_token: str | None = None,
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
+        _defer_view: bool = False,
     ) -> str:
         self._ensure_accepting_windows()
         return self._actions_controller.add_imagetool_child(
@@ -3244,6 +3013,7 @@ class ImageToolManager(_ImageToolManagerBase):
             source_snapshot_token=source_snapshot_token,
             created_time=created_time,
             note=note,
+            _defer_view=_defer_view,
         )
 
     def index_from_slicer_area(self, slicer_area: ImageSlicerArea) -> int | None:
@@ -3326,6 +3096,8 @@ class ImageToolManager(_ImageToolManagerBase):
         created_time: datetime.datetime | str | bytes | None = None,
         note: str | bytes | None = None,
         _on_commit: Callable[[], None] | None = None,
+        _defer_view: bool = False,
+        _file_data: xr.DataArray | None = None,
     ) -> int:
         """Add a new ImageTool window to the manager and show it.
 
@@ -3350,13 +3122,8 @@ class ImageToolManager(_ImageToolManagerBase):
             Index of the added ImageTool window.
         """
         self._ensure_accepting_windows()
-        if provenance_spec is None and tool.provenance_spec is not None:
-            self._workspace_controller.adopt_external_code(
-                provenance_code_trust_entries(
-                    tool.provenance_spec,
-                    location_prefix="imported-imagetool/provenance",
-                )
-            )
+        node_uid = self._next_node_uid(uid)
+        self._operations.prepare_image_inputs(node_uid, tool, provenance_spec)
         if provenance_spec is not None:
             tool.set_provenance_spec(provenance_spec)
         if index is None or index in self._tool_graph.root_wrappers:
@@ -3366,7 +3133,7 @@ class ImageToolManager(_ImageToolManagerBase):
         wrapper = _ImageToolWrapper(
             self,
             index,
-            self._next_node_uid(uid),
+            node_uid,
             tool,
             watched_var=watched_var,
             watched_workspace_link_id=watched_workspace_link_id,
@@ -3388,21 +3155,31 @@ class ImageToolManager(_ImageToolManagerBase):
         )
         if _on_commit is not None:
             _on_commit()
+        if _file_data is not None:
+            self._operations.observe(wrapper, file_data=_file_data)
         self._register_root_wrapper(wrapper)
         wrapper.update_title()
-
-        self._sigReloadLinkers.emit()
+        if _defer_view:
+            return index
 
         if activate:
             erlab.interactive.utils.activate_window(tool, show=show)
         elif show:
             tool.show()
 
-        # Add to view after initialization
-        self.tree_view.imagetool_added(index)
+        self._insert_imagetool_row(wrapper.uid)
         self._mark_node_added(wrapper.uid)
-
         return index
+
+    def _insert_imagetool_row(self, uid: str) -> None:
+        """Expose a registered root or child when the entire result is ready."""
+        node = self._tool_graph.nodes[uid]
+        if isinstance(node, _ImageToolWrapper):
+            self._sigReloadLinkers.emit()
+            self.tree_view.imagetool_added(node.index)
+        elif node.parent_uid is not None:
+            self.tree_view.childtool_added(uid, node.parent_uid)
+            self._update_actions()
 
     @QtCore.Slot()
     def garbage_collect(self) -> None:

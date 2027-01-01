@@ -17,9 +17,12 @@ import erlab.interactive.imagetool._serialization as imagetool_serialization
 import erlab.interactive.imagetool.manager._workspace._arrays as workspace_arrays
 import erlab.interactive.imagetool.manager._workspace._format as workspace_format
 import erlab.interactive.imagetool.manager._workspace._loading as workspace_loading
+from erlab._provenance import ProvenanceGraph
+from erlab._provenance._document import GraphDocument
+from erlab._provenance._model import ScriptInput, script
 from erlab.extensions._models import _script_name_key
 from erlab.interactive import _persistence_constants
-from erlab.interactive.imagetool._provenance._model import ScriptInput, script
+from erlab.utils import _netcdf
 from tests.interactive.imagetool.manager.workspace._support import (
     _workspace_test_file_spec,
 )
@@ -905,41 +908,30 @@ def test_qt_window_state_restores_maximized_normal_geometry(qtbot) -> None:
 
 
 def test_imagetool_private_coord_serialization_edge_cases() -> None:
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     private_prefix = "__erlab_imagetool_coord_"
     data_name = _persistence_constants.ITOOL_DATA_NAME
     valid_payload = json.dumps(
         [{"coord_name": "Fake Motor", "variable_name": "private", "dims": ["x"]}]
     )
 
-    assert imagetool_serialization.private_coord_records_from_attrs(
+    assert _netcdf.private_coord_records_from_attrs(
         {private_attr: valid_payload.encode()}
     ) == ({"coord_name": "Fake Motor", "variable_name": "private", "dims": ("x",)},)
+    assert _netcdf.private_coord_records_from_attrs({private_attr: 1}) == ()
+    assert _netcdf.private_coord_records_from_attrs({private_attr: "{not-json"}) == ()
     assert (
-        imagetool_serialization.private_coord_records_from_attrs({private_attr: 1})
-        == ()
+        _netcdf.private_coord_records_from_attrs({private_attr: json.dumps([[]])}) == ()
     )
     assert (
-        imagetool_serialization.private_coord_records_from_attrs(
-            {private_attr: "{not-json"}
-        )
-        == ()
-    )
-    assert (
-        imagetool_serialization.private_coord_records_from_attrs(
-            {private_attr: json.dumps([[]])}
-        )
-        == ()
-    )
-    assert (
-        imagetool_serialization.private_coord_records_from_attrs(
+        _netcdf.private_coord_records_from_attrs(
             {private_attr: json.dumps([{"coord_name": "Fake Motor", "dims": ["x"]}])}
         )
         == ()
     )
     assert (
-        imagetool_serialization.private_coord_variable_names(
-            xr.Dataset({"other": ("x", [1.0])})
+        _netcdf.private_coord_variable_names(
+            xr.Dataset({"other": ("x", [1.0])}), _persistence_constants.ITOOL_DATA_NAME
         )
         == ()
     )
@@ -949,23 +941,35 @@ def test_imagetool_private_coord_serialization_edge_cases() -> None:
             data_name: ("x", np.arange(2.0)),
             f"{private_prefix}0": ("x", np.arange(2.0) + 10.0),
         },
-        coords={"x": np.arange(2.0), "Fake Motor": ("x", np.arange(2.0) + 20.0)},
+        coords={
+            "x": np.arange(2.0),
+            "Fake Motor": ("x", np.arange(2.0) + 20.0),
+            "Other Motor": ("y", np.arange(3.0)),
+        },
     )
-    encoded = imagetool_serialization.encode_private_coords(ds)
+    encoded = _netcdf.encode_private_coords(ds, _persistence_constants.ITOOL_DATA_NAME)
 
-    assert imagetool_serialization.private_coord_variable_names(encoded) == (
-        f"{private_prefix}1",
+    xr.testing.assert_identical(encoded.coords["Other Motor"], ds.coords["Other Motor"])
+    assert _netcdf.private_coord_variable_names(
+        encoded, _persistence_constants.ITOOL_DATA_NAME
+    ) == (f"{private_prefix}1",)
+    restored = _netcdf.restore_private_coords(
+        encoded, _persistence_constants.ITOOL_DATA_NAME
     )
-    restored = imagetool_serialization.restore_private_coords(encoded)
     xr.testing.assert_equal(restored.coords["Fake Motor"], ds.coords["Fake Motor"])
 
 
 def test_imagetool_private_coord_restore_ignores_invalid_records() -> None:
-    private_attr = imagetool_serialization.PRIVATE_COORDS_ATTR
+    private_attr = _netcdf.PRIVATE_COORDS_ATTR
     data_name = _persistence_constants.ITOOL_DATA_NAME
     missing_data = xr.Dataset({"other": ("x", [1.0])})
 
-    assert imagetool_serialization.restore_private_coords(missing_data) is missing_data
+    assert (
+        _netcdf.restore_private_coords(
+            missing_data, _persistence_constants.ITOOL_DATA_NAME
+        )
+        is missing_data
+    )
 
     payload = json.dumps(
         [
@@ -982,7 +986,9 @@ def test_imagetool_private_coord_restore_ignores_invalid_records() -> None:
     )
     encoded[data_name].attrs[private_attr] = payload
 
-    restored = imagetool_serialization.restore_private_coords(encoded)
+    restored = _netcdf.restore_private_coords(
+        encoded, _persistence_constants.ITOOL_DATA_NAME
+    )
 
     assert private_attr not in restored[data_name].attrs
     assert "Missing" not in restored.coords
@@ -997,7 +1003,9 @@ def test_imagetool_private_coord_restore_ignores_invalid_records() -> None:
         }
     )
 
-    legacy_restored = imagetool_serialization.restore_private_coords(legacy)
+    legacy_restored = _netcdf.restore_private_coords(
+        legacy, _persistence_constants.ITOOL_DATA_NAME
+    )
 
     assert "plain" in legacy_restored.data_vars
     assert "Fake Motor" in legacy_restored.data_vars
@@ -1264,6 +1272,7 @@ def test_workspace_attr_typed_encoding_roundtrips_safe_values(caplog) -> None:
 
 def test_workspace_metadata_helpers_cover_invalid_payloads() -> None:
     manifest = workspace_format._workspace_manifest_payload(
+        document=GraphDocument.capture(ProvenanceGraph()),
         root_order=["1"],
         nodes=[{"path": "1"}],
         erlab_version="test",
@@ -1292,17 +1301,13 @@ def test_workspace_metadata_helpers_cover_invalid_payloads() -> None:
         )
         == []
     )
-    assert workspace_format._workspace_manifest_payload_entries(
-        {
-            "nodes": [
-                {"uid": "legacy", "kind": "tool", "path": "2"},
-                {"uid": "missing", "kind": "tool"},
-            ]
-        }
-    ) == [("legacy", "tool", "2/tool")]
-    assert (
-        workspace_format._workspace_manifest_payload_path(manifest, "missing") is None
+    legacy = {"uid": "legacy", "kind": "tool", "path": "2"}
+    entries = {"nodes": [legacy, {"uid": "missing", "kind": "tool"}]}
+    assert workspace_format._find_workspace_payload(entries, "legacy") == (
+        legacy,
+        "2/tool",
     )
+    assert workspace_format._find_workspace_payload(entries, "missing") is None
 
 
 def test_workspace_embedded_script_entry_uses_exact_filename_and_hash() -> None:
@@ -1328,6 +1333,19 @@ def test_workspace_embedded_script_entry_uses_exact_filename_and_hash() -> None:
             source_hash=source_hash,
             object_id="extension-source-wrong",
         )
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning:erlab")
+def test_workspace_schema_from_single_value_hdf5_attribute(tmp_path) -> None:
+    path = tmp_path / "schema-3.itws"
+    key = "imagetool_workspace_schema_version"
+    with h5py.File(path, "w") as h5_file:
+        # The 3.21 writer used h5netcdf, which can store a scalar as an array.
+        h5_file.attrs[key] = np.array([3])
+
+    assert workspace_arrays._read_workspace_metadata(path) == (3, None)
+    with pytest.raises(ValueError, match="schema version"):
+        workspace_format._workspace_file_metadata_from_attrs({key: np.array([3, 7])})
 
 
 def test_workspace_immutable_generation_helpers_filter_invalid_manifest_entries() -> (

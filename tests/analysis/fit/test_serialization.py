@@ -296,3 +296,15 @@ def test_released_builtin_result_normalizes_without_evaluation(
     restored = loads_result(normalized)
     assert type(restored.model) is model_class
     np.testing.assert_allclose(restored.best_fit, result.best_fit)
+
+
+def test_expression_model_remembers_initialization():
+    expr = "a*x + offset"
+    model = lmfit.models.ExpressionModel(expr, init_script="offset = 4")
+    x = np.arange(5.0)
+    result = model.fit(2 * x + 4, x=x, a=1.0)
+    restored = loads_model(dumps_model(model))
+    assert restored.param_names == ["a"]
+    np.testing.assert_allclose(restored.eval(x=x, a=2), 2 * x + 4)
+    restored_fit = loads_result(dumps_result(result))
+    np.testing.assert_allclose(restored_fit.eval(x=x), 2 * x + 4)

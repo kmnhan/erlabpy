@@ -40,7 +40,7 @@ import xarray as xr
 
 from erlab.constants import TINY, kb_eV
 from erlab.utils._array_jit import _clip_tiny
-from erlab.utils.array import broadcast_args
+from erlab.utils.array import _apply_parallel_ufunc, broadcast_args
 
 S2PI = np.sqrt(2 * np.pi)
 
@@ -169,13 +169,12 @@ def _apply_ufunc_1d(
                 attrs=x_darr.attrs,
             )
 
-        result = xr.apply_ufunc(
+        result = _apply_parallel_ufunc(
             lambda x_1d: func(x_1d, **kwargs),
             x_darr,
             input_core_dims=[[x_darr.dims[0]]],
             output_core_dims=[[x_darr.dims[0]]],
             keep_attrs=True,
-            dask="parallelized",
             output_dtypes=[np.float64],
         )
         return result.rename(None)
@@ -193,7 +192,7 @@ def _apply_ufunc_1d(
     def _wrapped(x_1d, *values):
         return func(x_1d, **dict(zip(kw_names, values, strict=False)))
 
-    result = xr.apply_ufunc(
+    result = _apply_parallel_ufunc(
         _wrapped,
         x_darr,
         *kwargs.values(),
@@ -201,7 +200,6 @@ def _apply_ufunc_1d(
         output_core_dims=[[core_dim]],
         vectorize=True,
         keep_attrs=True,
-        dask="parallelized",
         output_dtypes=[np.float64],
     )
 

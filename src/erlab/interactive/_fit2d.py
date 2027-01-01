@@ -28,9 +28,31 @@ from xarray_lmfit.modelfit import (
 )
 
 import erlab.interactive.utils
+from erlab._provenance import _fit as recorded_fit
+from erlab._provenance._checkpoint import checkpoint_data
+from erlab._provenance._model import (
+    ReplayStep,
+    ToolProvenanceOperation,
+    ToolProvenanceSpec,
+    recipe,
+    script,
+)
+from erlab._provenance._operations import (
+    AssignCoord1DOperation,
+    FitParameterSelectionOperation,
+    FitRangeEdit,
+    IselOperation,
+    ModelFitOperation,
+    ScriptCodeOperation,
+    SelOperation,
+    _model_fit_parameters_code,
+    _ModelFitParameterSpec,
+)
+from erlab.analysis.fit import _serialization as fit_serialization
+from erlab.analysis.fit._parameter import _broadcast_uncertainty
 from erlab.interactive._fit1d import (
     Fit1DTool,
-    _broadcast_uncertainty,
+    _capture_weighting,
     _FitJob,
     _FitRestoreState,
     _FitSetup,
@@ -38,23 +60,7 @@ from erlab.interactive._fit1d import (
     _SnapCursorLine,
     _State2D,
     _uncertainty_from_weights,
-    _validate_uncertainty_input,
     _validate_weights_input,
-)
-from erlab.interactive.imagetool._provenance._model import (
-    ReplayStep,
-    ToolProvenanceOperation,
-    ToolProvenanceSpec,
-    recipe,
-    script,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    IselOperation,
-    ModelFitOperation,
-    ScriptCodeOperation,
-    SelOperation,
-    _model_fit_parameters_code,
-    _ModelFitParameterSpec,
 )
 
 if typing.TYPE_CHECKING:
@@ -67,7 +73,6 @@ if typing.TYPE_CHECKING:
         FigureFitParameterSourceSnapshot,
         FigureFitSourceSnapshot,
     )
-    from erlab.interactive.imagetool.manager import ImageToolManager
 
 else:
     import lazy_loader as _lazy
@@ -407,13 +412,13 @@ class Fit2DTool(Fit1DTool):
             assign="result",
         )
     )
-    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = "__ftool_fit_results__"
+    _PERSISTED_FIT_RESULT_VAR: typing.ClassVar[str] = recorded_fit.FIT_ROWS
     _PERSISTED_FIT_RESULT_DIM: typing.ClassVar[str] = "__ftool_fit_results_bytes__"
-    _PERSISTED_FIT_INDEX_DIM: typing.ClassVar[str] = "__ftool_fit_result_index__"
+    _PERSISTED_FIT_INDEX_DIM: typing.ClassVar[str] = recorded_fit.ROW_INDEX
     _PERSISTED_FIT_CURRENT_ATTR: typing.ClassVar[str] = "__ftool_fit_is_current__"
-    _FIT_RANGE_MIN_COORD: typing.ClassVar[str] = "__ftool_fit_range_min__"
-    _FIT_RANGE_MAX_COORD: typing.ClassVar[str] = "__ftool_fit_range_max__"
-    _FIT_PARAMETER_AXES_VAR: typing.ClassVar[str] = "__ftool_fit_parameter_axes__"
+    _FIT_RANGE_MIN_COORD: typing.ClassVar[str] = recorded_fit.RANGE_MIN
+    _FIT_RANGE_MAX_COORD: typing.ClassVar[str] = recorded_fit.RANGE_MAX
+    _FIT_PARAMETER_AXES_VAR: typing.ClassVar[str] = recorded_fit.PARAMETER_AXES
     _PARAMETER_OUTPUT_SEPARATOR: typing.ClassVar[str] = ":"
     _direct_weights_full: xr.DataArray | None
 
@@ -435,9 +440,6 @@ class Fit2DTool(Fit1DTool):
             data_method="_parameter_stderr_output_data",
         ),
     }
-
-    def _script_provenance_input_name(self) -> str:
-        return self._data_name_full
 
     @classmethod
     def _parameter_output_id(cls, output: Output, param_name: str) -> str:
@@ -474,17 +476,20 @@ class Fit2DTool(Fit1DTool):
 
     @property
     def tool_data(self) -> xr.DataArray:
-        return self._data_full
+        return self._data_view(self._data_full)
 
     @property
     def uncertainty(self) -> xr.DataArray | None:
         """Absolute standard uncertainty used for weighted fitting."""
-        return self._uncertainty_full
+        return (
+            None
+            if self._uncertainty_full is None
+            else self._data_view(self._uncertainty_full)
+        )
 
     def _set_uncertainty(self, uncertainty: xr.DataArray | None) -> None:
-        self._direct_weights_full = None
-        self._uncertainty_full = _validate_uncertainty_input(
-            self._data_full, uncertainty
+        self._direct_weights_full, self._uncertainty_full = _capture_weighting(
+            self._data_full, uncertainty=uncertainty
         )
         self._direct_weights = None
         self._uncertainty = self._current_uncertainty()
@@ -493,11 +498,8 @@ class Fit2DTool(Fit1DTool):
     def _set_direct_weights(
         self, weights: xr.DataArray | None, *, weights_name: str | None = None
     ) -> None:
-        self._direct_weights_full = _validate_weights_input(self._data_full, weights)
-        self._uncertainty_full = (
-            None
-            if self._direct_weights_full is None
-            else _uncertainty_from_weights(self._direct_weights_full)
+        self._direct_weights_full, self._uncertainty_full = _capture_weighting(
+            self._data_full, weights=weights
         )
         self._direct_weights = self._current_direct_weights()
         self._uncertainty = self._current_uncertainty()
@@ -659,14 +661,9 @@ class Fit2DTool(Fit1DTool):
         data_name: str,
     ) -> None:
         data = self._without_fit_range_coords(data)
-        self._data_full: xr.DataArray = data
-        if uncertainty is not None and direct_weights is not None:
-            raise ValueError("Only one of `uncertainty` and direct weights can be set")
-        self._direct_weights_full = _validate_weights_input(data, direct_weights)
-        self._uncertainty_full = (
-            _validate_uncertainty_input(data, uncertainty)
-            if self._direct_weights_full is None
-            else _uncertainty_from_weights(self._direct_weights_full)
+        self._data_full = checkpoint_data(data)
+        self._direct_weights_full, self._uncertainty_full = _capture_weighting(
+            self._data_full, uncertainty=uncertainty, weights=direct_weights
         )
         self._y_dim_name: Hashable = data.dims[0]
         self._y_values_cache: np.ndarray | None = None
@@ -694,7 +691,7 @@ class Fit2DTool(Fit1DTool):
         self._fit_2d_last_completed_idx: int | None = None
         self._fit_2d_last_completed_elapsed: float | None = None
         self._fit_2d_sequence_write_history: bool | None = None
-        self._fit_2d_revision: int | None = None
+        self._fit_2d_job: _FitJob | None = None
         self._fit_2d_generation: int | None = None
 
     def _without_fit_range_coords(self, data: xr.DataArray) -> xr.DataArray:
@@ -883,19 +880,6 @@ class Fit2DTool(Fit1DTool):
             return result_ds
         return result_ds.isel({self._coord_name: np.flatnonzero(keep)})
 
-    def _restore_fit_coord_order(self, result_ds: xr.Dataset) -> xr.Dataset:
-        if self._coord_name not in result_ds.dims:
-            return result_ds
-        if self._coord_name in self._data_full.coords:
-            source_coord = np.asarray(self._data_full.coords[self._coord_name].values)
-        else:
-            source_coord = np.arange(self._data_full.sizes[self._coord_name])
-        result_coord = np.asarray(result_ds.get_index(self._coord_name).values)
-        ordered = source_coord[np.isin(source_coord, result_coord)]
-        if ordered.size != result_coord.size:
-            return result_ds
-        return result_ds.reindex({self._coord_name: ordered})
-
     def _restore_fit_parameter_axes(self, result_ds: xr.Dataset) -> xr.Dataset:
         """Remove alignment padding and recover each slice's parameter order."""
         result_ds = self._unpack_figure_fit_metadata(result_ds)
@@ -924,27 +908,6 @@ class Fit2DTool(Fit1DTool):
         fit_ranges: list[tuple[float, float]] | None = None,
     ) -> xr.Dataset:
         """Align different result indexes and retain the identical-index fast path."""
-        if any(
-            any(str(name).startswith("__figure_fit_") for name in result.attrs)
-            for result in results
-        ):
-            prepared = []
-            for result in results:
-                metadata = {
-                    name: value
-                    for name, value in result.attrs.items()
-                    if str(name).startswith("__figure_fit_")
-                }
-                prepared_result = result.assign(
-                    __figure_fit_metadata__=xr.DataArray(json.dumps(metadata))
-                )
-                prepared_result.attrs = {
-                    name: value
-                    for name, value in result.attrs.items()
-                    if name not in metadata
-                }
-                prepared.append(prepared_result)
-            results = prepared
         if fit_ranges is None:
             range_coord_names = (
                 self._FIT_RANGE_MIN_COORD,
@@ -983,57 +946,9 @@ class Fit2DTool(Fit1DTool):
                 self._fit_result_with_explicit_range(result, fit_ranges[0])
                 for result in results
             ]
-        indexes = [
-            {name: index for name, index in result.xindexes.items() if name != dim}
-            for result in results
-        ]
-        identical_indexes = all(
-            other.keys() == indexes[0].keys()
-            and all(index.equals(other[name]) for name, index in indexes[0].items())
-            for other in indexes[1:]
+        return recorded_fit.concat_results(
+            self._data_full, self._coord_name, results, dim, mixed_ranges=mixed_ranges
         )
-        mixed_parameter_axes = any(
-            (name in indexes[0]) != (name in other)
-            or (
-                name in indexes[0]
-                and name in other
-                and not indexes[0][name].equals(other[name])
-            )
-            for other in indexes[1:]
-            for name in ("param", "cov_i", "cov_j")
-        )
-        if mixed_parameter_axes:
-            # Parameter output axes can be reordered or restricted independently
-            # of ModelResult.params. Record their exact labels before alignment.
-            results = [
-                result.assign(
-                    {
-                        self._FIT_PARAMETER_AXES_VAR: xr.DataArray(
-                            json.dumps(
-                                {
-                                    name: result.get_index(name).tolist()
-                                    for name in ("param", "cov_i", "cov_j")
-                                    if name in result.dims
-                                }
-                            )
-                        )
-                    }
-                )
-                for result in results
-            ]
-        align_results = mixed_ranges or not identical_indexes
-        combined = xr.concat(
-            results,
-            dim=dim,
-            data_vars="all",
-            coords="all" if align_results else "minimal",
-            compat="override",
-            join="outer" if align_results else "override",
-            combine_attrs="override",
-        )
-        if align_results:
-            return self._restore_fit_coord_order(combined)
-        return combined
 
     def _selected_fit_ranges(self) -> list[tuple[float, float]] | None:
         results = self._result_ds_full[self._y_range_slice()]
@@ -1086,7 +1001,9 @@ class Fit2DTool(Fit1DTool):
             self._fit_2d_param_plot_refresh_pending = True
             return
         self._update_param_plot_options()
-        self._update_param_plot(notify=notify)
+        self._update_param_plot()
+        if notify:
+            self._notify_data_changed()
 
     def _sync_active_multi_fit_result_state(self) -> None:
         """Sync the newest Fit ×20 result at an explicit persistence boundary."""
@@ -1101,11 +1018,9 @@ class Fit2DTool(Fit1DTool):
         super()._flush_restore_work_for_save()
         self._sync_active_multi_fit_result_state()
 
-    def _fit_result_blob_for_persistence(self) -> np.ndarray | None:
-        self._sync_active_multi_fit_result_state()
-        return super()._fit_result_blob_for_persistence()
-
     def _fit_2d_sequence_active(self) -> bool:
+        if (owner := self._input_owner) is not None:
+            return owner.graph.pending_request(owner.uid) is not None
         return self._fit_2d_total > 0
 
     def _fit_2d_live_refresh_due(self) -> bool:
@@ -1176,7 +1091,9 @@ class Fit2DTool(Fit1DTool):
             return
         self._fit_2d_param_plot_refresh_pending = False
         self._update_param_plot_options()
-        self._update_param_plot(notify=notify)
+        self._update_param_plot()
+        if notify:
+            self._notify_data_changed()
 
     def _defer_next_fit_step(self, callback: Callable[[], None]) -> None:
         if not self._fit_2d_sequence_active():
@@ -1332,8 +1249,8 @@ class Fit2DTool(Fit1DTool):
         self.y_next_button.clicked.connect(self._next_index)
         self.y_prev_button.clicked.connect(self._prev_index)
         self.y_index_spin.valueChanged.connect(self._y_index_changed)
-        self.y_min_spin.valueChanged.connect(self._y_minmax_changed)
-        self.y_max_spin.valueChanged.connect(self._y_minmax_changed)
+        self.y_min_spin.valueChanged.connect(self._y_range_edited)
+        self.y_max_spin.valueChanged.connect(self._y_range_edited)
         index_layout_line.addWidget(QtWidgets.QLabel("Index"))
         index_layout_line.addWidget(self.y_index_spin)
         index_layout_line.addWidget(self.y_value_spin)
@@ -1752,24 +1669,32 @@ class Fit2DTool(Fit1DTool):
 
         self._do_transpose()
 
-    @_rebuild_ui(mark_fresh=False)
     def _do_transpose(self) -> None:
         """Transpose the full 2D data (swap axes)."""
-        self._init_full_data_state(
-            self._data_full.transpose(),
-            uncertainty=(
-                None
-                if self._uncertainty_full is None
-                or self._direct_weights_full is not None
-                else self._uncertainty_full.transpose()
-            ),
-            direct_weights=(
-                None
-                if self._direct_weights_full is None
-                else self._direct_weights_full.transpose()
-            ),
-            data_name=self._data_name_full,
+        self._dispatch_editor_change(self._transpose_data)
+
+    def _transpose_data(self) -> None:
+        # Retry with the same target if a redraw fails after changing the axes.
+        data = self._data_full.transpose()
+        weights = self._direct_weights_full
+        uncertainty = self._uncertainty_full
+        self._clear_calculation(
+            functools.partial(
+                self._transpose_full_data,
+                data,
+                uncertainty=(
+                    uncertainty.transpose()
+                    if uncertainty is not None and weights is None
+                    else None
+                ),
+                direct_weights=None if weights is None else weights.transpose(),
+                data_name=self._data_name_full,
+            )
         )
+
+    @_rebuild_ui(mark_fresh=False)
+    def _transpose_full_data(self, data, **kwargs) -> None:
+        self._init_full_data_state(data, **kwargs)
 
     @QtCore.Slot()
     def _domain_changed(self) -> None:
@@ -1940,11 +1865,7 @@ class Fit2DTool(Fit1DTool):
         self._update_param_plot()
 
     @QtCore.Slot()
-    @QtCore.Slot(int)
-    def _update_param_plot(
-        self, _index: int | None = None, *, notify: bool = True
-    ) -> None:
-        del _index
+    def _update_param_plot(self) -> None:
         param_name = self.param_plot_combo.currentText()
         self.param_plot.setLabel("bottom", param_name)
         plot_y, param_values, param_errors = self._param_plot_data(param_name)
@@ -1952,8 +1873,6 @@ class Fit2DTool(Fit1DTool):
         self.param_plot_scatter.setData(x=param_values, y=plot_y)
         self._sync_param_plot_overlay_check()
         self._update_param_plot_overlays()
-        if notify:
-            self._notify_data_changed()
 
     def _on_image_legend_sample_clicked(self, sample, event=None) -> None:
         """Mirror legend-driven visibility changes to error bars and state."""
@@ -2100,13 +2019,18 @@ class Fit2DTool(Fit1DTool):
                 names.append(name)
         return names
 
+    def _parameter_axis(self, y: np.ndarray) -> xr.Variable:
+        return xr.Variable(
+            (self._y_dim_name,), y, attrs=self._data_full[self._y_dim_name].attrs
+        )
+
     def _param_plot_dataarrays(
         self, param_name: str, *, include_missing: bool = False
     ) -> tuple[xr.DataArray, xr.DataArray]:
         plot_y, param_values, param_errors = self._param_plot_data(
             param_name, include_missing=include_missing
         )
-        coords = {self._y_dim_name: plot_y}
+        coords = {self._y_dim_name: self._parameter_axis(plot_y)}
         dims = (self._y_dim_name,)
         return (
             xr.DataArray(
@@ -2138,6 +2062,128 @@ class Fit2DTool(Fit1DTool):
         values, errors = self._param_plot_dataarrays(param_name)
         return errors if stderr else values
 
+    def _uses_parameter_graph(self) -> bool:
+        # Keep the existing script export for older fits and custom models.
+        return (
+            self._direct_weights_full is None
+            and self._infer_model_choice(self._model)
+            in ModelFitOperation.supported_models
+            and any(
+                ds is not None and "__figure_fit_configuration__" in ds.attrs
+                for ds in self._result_ds_full[self._y_range_slice()]
+            )
+        )
+
+    def _parameter_range(self):
+        rows = self._y_range_slice()
+        if rows.start == 0 and rows.stop == self._data_full.sizes[self._y_dim_name]:
+            return None
+        return self._y_dim_name, rows.start, rows.stop
+
+    def _graph_output_step(self, output_id: str) -> FitParameterSelectionOperation:
+        parts = self._parameter_output_parts(output_id)
+        if parts is None or not parts[1]:
+            raise ValueError("Select a fit parameter to open in ImageTool.")
+        output = parts[0]
+        return FitParameterSelectionOperation(
+            parameter=parts[1],
+            selection=self._parameter_range(),
+            output="stderr"
+            if output == self.Output.PARAMETER_STDERR
+            else "value_valid_stderr"
+            if output == self.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
+            else "value",
+        )
+
+    def _run_fit(self) -> bool:
+        if self._calculation_node is None:
+            return super()._run_fit()
+        self._submit_rows((self._current_idx,))
+        return True
+
+    def _submit_fit(self, count):
+        self._submit_rows((self._current_idx,), iterations=count)
+
+    def _submit_rows(self, indices, iterations=1) -> None:
+        from erlab._provenance._operations import FitRowsOperation
+
+        owner = self._calculation_node
+        if owner is None:
+            raise RuntimeError("There is no managed fit")
+        previous = owner.graph.tool_application(owner.uid)
+        rows = {}
+        if previous is not None:
+            if not isinstance(previous.operation, FitRowsOperation):
+                raise ValueError("Imported fits need explicit settings")
+            rows = {r.index: r for r in previous.operation.rows}
+        mode = self.fill_mode_combo.currentText()
+        for pos, index in enumerate(indices):
+            count = {"Previous": 1, "Extrapolate": 2, "None": 0}[mode]
+            seeds = tuple(reversed(indices[max(0, pos - count) : pos]))
+            params = (
+                self._params
+                if seeds or index == self._current_idx
+                else self._params_full[index]
+            )
+            if params is None:
+                params = self._params
+            rows[index] = self._fit_row(index, params, seeds, iterations)
+        if rows:
+            owner.graph.apply_tool(
+                owner.uid,
+                FitRowsOperation(
+                    row_dim=self._y_dim_name,
+                    weighting=self._fit_weighting(),
+                    rows=tuple(rows[key] for key in sorted(rows)),
+                ),
+            )
+
+    def _accepted_fit_operations(
+        self,
+        results: list[xr.Dataset | None],
+        *,
+        param_name: str | None = None,
+        stderr: bool = False,
+        for_weighted_fit: bool = False,
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        """Use the submitted inputs, initial parameters and settings of all rows."""
+        if not results or results[0] is None:
+            return ()
+        attrs = results[0].attrs
+        config = attrs.get("__figure_fit_configuration__")
+        if not config:
+            return ()
+        initial = []
+        for ds in results:
+            if ds is None or ds.attrs.get("__figure_fit_configuration__") != config:
+                return ()
+            params = self._extract_fit_result(ds).init_params
+            if params is None:
+                return ()
+            initial.append(params)
+        # Older or incomplete fit metadata cannot establish an executable recipe.
+        try:
+            submitted = json.loads(config)
+            current = json.loads(self._figure_fit_configuration())
+            if any(
+                submitted[key] != current[key]
+                for key in ("coordinate", "weighting", "weighting_values")
+            ):
+                return ()
+            operation = self._parameter_model_fit_operation(
+                param_name,
+                stderr=stderr,
+                for_weighted_fit=for_weighted_fit,
+                model=self._extract_fit_result(results[0]).model,
+                initial=initial,
+                submitted=submitted,
+            )
+        except (KeyError, TypeError, ValueError):
+            return ()
+        if operation is None:
+            return ()
+        return self._model_fit_operations(operation)
+
     def _show_dataarray_in_itool(
         self,
         data: xr.DataArray,
@@ -2150,10 +2196,7 @@ class Fit2DTool(Fit1DTool):
                 provenance_spec=self.detached_output_imagetool_provenance(data),
             )
         else:
-            output_data = self.output_imagetool_data(output_id)
-            if output_data is None:
-                return
-            tool = self._launch_output_imagetool(output_data, output_id=output_id)
+            tool = self._launch_output_imagetool(output_id=output_id)
         if tool is not None:
             self._itool = tool
 
@@ -2161,54 +2204,16 @@ class Fit2DTool(Fit1DTool):
         self,
         param_name: str,
         output: Output,
-        data: xr.DataArray,
     ) -> str | None:
         output_id = self._parameter_output_id(output, param_name)
-        output_data = self.output_imagetool_data(output_id)
-        if output_data is None:
-            return None
-        tool = self._open_output_imagetool(
-            output_data,
-            output_id=output_id,
-            provenance_spec=self.output_imagetool_provenance(output_id, output_data),
-            prompt_on_reuse=False,
-        )
+        tool = self._launch_output_imagetool(output_id=output_id, prompt_on_reuse=False)
         if tool is None:
             return None
         target = self._output_imagetool_target(output_id)
         return target if isinstance(target, str) else None
 
-    def _parameter_output_targets(
-        self,
-        manager: ImageToolManager,
-        param_name: str,
-        values: xr.DataArray,
-        stderr: xr.DataArray,
-        *,
-        values_output: Output = Output.PARAMETER_VALUES,
-    ) -> tuple[str, str] | None:
-        values_output_id = self._parameter_output_id(values_output, param_name)
-        previous_values_target = self._output_imagetool_target(values_output_id)
-        values_target = self._parameter_output_target(param_name, values_output, values)
-        if values_target is not None:
-            stderr_target = self._parameter_output_target(
-                param_name, self.Output.PARAMETER_STDERR, stderr
-            )
-            if stderr_target is not None:
-                return values_target, stderr_target
-            if previous_values_target is None:
-                manager._remove_childtool(values_target)
-                self._clear_output_imagetool_target(values_output_id)
-        self._show_warning(
-            "Could not open parameter data",
-            "Could not open the selected parameter values and standard errors "
-            "in ImageTool Manager.",
-        )
-        return None
-
     def _open_parameter_values_in_ftool(self) -> None:
-        manager, parent_uid = self._managed_output_imagetool_parent()
-        if manager is None or parent_uid is None:
+        if (node := self._managed_node) is None:
             self._show_warning(
                 "ImageTool Manager required",
                 "Open ftool in ImageTool Manager to fit parameter values.",
@@ -2219,41 +2224,40 @@ class Fit2DTool(Fit1DTool):
         if current is None:
             return
 
-        param_name, values, stderr = current
-        values_output = self.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT
-        output_ids = (
-            self._parameter_output_id(values_output, param_name),
-            self._parameter_output_id(self.Output.PARAMETER_STDERR, param_name),
-        )
-        previous_targets = tuple(
-            self._output_imagetool_target(output_id) for output_id in output_ids
-        )
-        targets = self._parameter_output_targets(
-            manager,
-            param_name,
-            values,
-            stderr,
-            values_output=values_output,
-        )
-        if targets is None:
-            return
-
-        if manager.open_weighted_ftool(*targets) is not None:
-            return
-        for output_id, previous_target, target in zip(
-            output_ids, previous_targets, targets, strict=True
+        manager = node.manager
+        param_name, _, _ = current
+        targets = []
+        created = []
+        for output in (
+            self.Output.PARAMETER_VALUES_FOR_WEIGHTED_FIT,
+            self.Output.PARAMETER_STDERR,
         ):
-            if previous_target is None:
-                manager._remove_childtool(target)
-                self._clear_output_imagetool_target(output_id)
+            existing = self._output_imagetool_target(
+                self._parameter_output_id(output, param_name)
+            )
+            target = self._parameter_output_target(param_name, output)
+            if target is None:
+                self._show_warning(
+                    "Could not open parameter data",
+                    "Could not open the selected parameter values and standard errors "
+                    "in ImageTool Manager.",
+                )
+                break
+            targets.append(target)
+            if existing is None:
+                created.append(target)
+        else:
+            if manager.open_weighted_ftool(*targets) is not None:
+                return
+        for target in created:
+            manager._remove_childtool(target)
 
     def _add_parameter_plot_to_figure(self) -> None:
         current = self.param_plot._current_param_dataarrays()
         if current is None:
             return
 
-        manager, parent_uid = self._managed_output_imagetool_parent()
-        if manager is None or parent_uid is None:
+        if (node := self._managed_node) is None:
             self._show_warning(
                 "ImageTool Manager required",
                 "Open ftool in ImageTool Manager to add parameter plots to Figure "
@@ -2262,7 +2266,7 @@ class Fit2DTool(Fit1DTool):
             return
 
         param_name, _values, _stderr = current
-        manager._figure_workflows.add_fit_parameters_to_figure(
+        node.manager._figure_workflows.add_fit_parameters_to_figure(
             self, parameter=param_name
         )
 
@@ -2352,11 +2356,13 @@ class Fit2DTool(Fit1DTool):
             params[name].value = float(data.coords[coord_name].item())
         return params
 
-    def _load_contents_from_index(self) -> bool:
+    def _load_row_inputs(self) -> None:
         self._data = self._data_full.isel({self._y_dim_name: self._current_idx})
         self._direct_weights = self._current_direct_weights()
         self._uncertainty = self._current_uncertainty()
 
+    def _load_contents_from_index(self) -> bool:
+        self._load_row_inputs()
         params = self._params_full[self._current_idx]
         params_from_coord = self._params_from_coord_full[self._current_idx]
         last_ds = self._result_ds_full[self._current_idx]
@@ -2546,7 +2552,62 @@ class Fit2DTool(Fit1DTool):
         self._update_param_plot_options()
         self._update_param_plot()
 
+    def _initial_calculation(self):
+        from erlab._provenance._graph import ImportedResult
+
+        if (
+            self._fit_running()
+            or self._fit_running_multi
+            or self._fit_2d_sequence_active()
+        ):
+            raise ValueError("Cannot register the tool while a fit is running")
+        self._flush_restore_work()
+        if (completed := self._completed_fits()) is not None:
+            return completed
+        table = recorded_fit.parameter_table(
+            self._data_full,
+            self._y_dim_name,
+            slice(0, len(self._result_ds_full)),
+            self._fit_result_params_list(self._result_ds_full),
+        )
+        return (
+            () if table is None else ImportedResult(table, self._calculation_report())
+        )
+
+    def _install_fit_parameters(self, updates) -> None:
+        for index, fitted in updates:
+            self._params_full[index] = fitted.copy()
+
+    def _displayed_fits(self):
+        return self._result_ds_full
+
+    def _publish_selected_rows(self) -> None:
+        if (node := self._input_owner) is None:
+            self._notify_data_changed()
+        elif not (
+            self._restoring_from_dataset
+            or self._flushing_restore_work
+            or self._source_refreshing
+            or node._suspend_descendant_signal_propagation
+        ):
+            node.graph.update_tool_output(
+                node.uid,
+                FitRangeEdit(self._parameter_range()),
+                remember=self._remember_output_changes,
+            )
+
     @QtCore.Slot()
+    def _y_range_edited(self) -> None:
+        self._publish_selected_rows()
+        self._y_minmax_changed()
+
+    def _restore_history_state(self, state: Fit1DTool.StateModel) -> None:
+        previous = self._y_range_slice()
+        dims = self._data_full.dims
+        self.tool_status = state
+        if self._data_full.dims != dims or self._y_range_slice() != previous:
+            self._publish_selected_rows()
+
     def _y_minmax_changed(self) -> None:
         y_vals = self._y_values()
         min_idx = self.y_min_spin.value()
@@ -2725,6 +2786,9 @@ class Fit2DTool(Fit1DTool):
             case _:
                 pass
 
+        self._dispatch_editor_change(self._reset_all_rows)
+
+    def _reset_all_rows(self) -> None:
         source_params_full: list[lmfit.Parameters | None]
         if self._initial_params_template is not None:
             if not self._current_fit_execution_allowed(focus_on_block=True):
@@ -2761,13 +2825,16 @@ class Fit2DTool(Fit1DTool):
             ),
         )
         code_changed = candidate_entries != self._fit_code_entries
-        self._invalidate_fit_result_payload()
 
-        def apply_change() -> None:
+        def prepare() -> None:
             params_full = [
                 None if params is None else params.copy()
                 for params in source_params_full
             ]
+            self._clear_calculation(functools.partial(reset, params_full))
+
+        def reset(params_full: list[lmfit.Parameters | None]) -> None:
+            self._invalidate_fit_result_payload()
             self._params_full = params_full
             self._params_from_coord_full = [{} for _ in range(len(params_full))]
             self._result_ds_full = [None] * len(params_full)
@@ -2779,13 +2846,17 @@ class Fit2DTool(Fit1DTool):
             self._update_param_plot()
             self._mark_fit_stale()
 
-        self._apply_local_code_inventory_change(
+        allowed = self._apply_local_code_inventory_change(
             self._fit_code_entries,
             candidate_entries,
             evaluation_entries,
-            apply_change,
+            prepare,
             focus_on_block=True,
         )
+        if not allowed and self._pending_persisted_fit_is_current is not None:
+            # Discarding a deferred fit needs no model evaluation. A later
+            # approval must not restore a result the user has cleared.
+            self._clear_calculation(self._invalidate_fit_result_payload)
 
     def _set_fit_running(
         self,
@@ -2818,10 +2889,10 @@ class Fit2DTool(Fit1DTool):
 
     def _fit_job(self) -> _FitJob:
         """Identify the Fit2D slice submitted to a new worker."""
-        return _FitJob(
-            self._fit_config_revision,
-            int(self._current_idx),
-            self._current_fit_range(),
+        return dataclasses.replace(
+            self._fit_2d_job or super()._fit_job(),
+            target_index=int(self._current_idx),
+            fit_range=self._current_fit_range(),
         )
 
     def _fit_result_for_job(self, result_ds: xr.Dataset, job: _FitJob) -> xr.Dataset:
@@ -2835,8 +2906,8 @@ class Fit2DTool(Fit1DTool):
 
     def _fit_job_is_current(self, job: _FitJob) -> bool:
         """Reject an outcome if its configuration or target slice changed."""
-        return super()._fit_job_is_current(job) and (
-            job.target_index == self._current_idx
+        return (
+            super()._fit_job_is_current(job) and job.target_index == self._current_idx
         )
 
     def _fit_step_paint_widgets(self) -> tuple[QtWidgets.QWidget, ...]:
@@ -2872,6 +2943,10 @@ class Fit2DTool(Fit1DTool):
             end_idx = self.y_max_spin.value()
         else:
             end_idx = self.y_min_spin.value()
+        if self._calculation_node is not None:
+            step = 1 if direction == "up" else -1
+            self._submit_rows(range(start_idx, end_idx + step, step))
+            return
         self._fit_2d_initial_range = (
             self.y_min_spin.value(),
             self.y_max_spin.value(),
@@ -2882,6 +2957,7 @@ class Fit2DTool(Fit1DTool):
             if end_idx < start_idx
             else range(start_idx, end_idx + 1, 1)
         )
+        self._fit_2d_job = super()._fit_job()
         self._fit_2d_indices = list(indices)
         self._fit_2d_total = len(self._fit_2d_indices)
         self._fit_2d_direction = direction
@@ -2890,7 +2966,6 @@ class Fit2DTool(Fit1DTool):
         self._fit_2d_live_refresh_pending = False
         self._fit_2d_param_plot_refresh_pending = False
         self._fit_2d_last_completed_idx = None
-        self._fit_2d_revision = self._fit_config_revision
         self._fit_sequence_generation += 1
         generation = self._fit_sequence_generation
         self._fit_2d_generation = generation
@@ -2936,7 +3011,9 @@ class Fit2DTool(Fit1DTool):
     def _start_next_fit_2d(self, generation: int) -> None:
         if generation != self._fit_2d_generation:
             return
-        if self._fit_2d_revision != self._fit_config_revision:
+        if self._fit_2d_job is None or not super()._fit_job_is_current(
+            self._fit_2d_job
+        ):
             self._finish_fit_2d_sequence()
             return
         if self._fit_cancel_requested:
@@ -2994,72 +3071,49 @@ class Fit2DTool(Fit1DTool):
             self._fit_errored(message)
             self._finish_fit_2d_sequence()
 
-        try:
-            fit_data = self._fit_data()
-            weights = self._fit_weights()
-        except Exception:
-            self._fit_start_errored(multi=True)
-            self._finish_fit_2d_sequence()
-            return
-
-        if weights is None:
-            started = self._start_fit_worker(
-                fit_data,
-                self._params,
-                multi=True,
-                step=step,
-                total=self._fit_2d_total,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
-        else:
-            started = self._start_fit_worker(
-                fit_data,
-                self._params,
-                weights=weights,
-                multi=True,
-                step=step,
-                total=self._fit_2d_total,
-                on_success=_on_success,
-                on_timeout=_on_timeout,
-                on_error=_on_error,
-            )
+        started = self._start_fit_worker(
+            self._params,
+            multi=True,
+            step=step,
+            total=self._fit_2d_total,
+            on_success=_on_success,
+            on_timeout=_on_timeout,
+            on_error=_on_error,
+        )
         if not started:
             self._finish_fit_2d_sequence()
 
     def _finish_fit_2d_sequence(self) -> None:
+        self._fit_2d_job = None
+        final_idx = self._fit_2d_last_completed_idx
         try:
-            final_idx = self._fit_2d_last_completed_idx
             if final_idx is None and self._data_full.sizes[self._y_dim_name] > 0:
                 final_idx = self._current_idx
-            try:
-                if final_idx is not None:
-                    self._sync_fit_2d_sequence_view(
-                        final_idx,
-                        mark_fit_stale=self._result_ds_full[final_idx] is None,
-                    )
-                if self._serialized_fit_result_blob is None:
-                    self._cache_fit_result_payload()
-            finally:
-                self._fit_running_multi = False
-                self._fit_2d_indices = []
-                self._fit_2d_total = 0
-                self._fit_2d_direction = None
-                self._fit_2d_initial_range = None
-                self._fit_2d_last_completed_idx = None
-                self._fit_2d_last_completed_elapsed = None
-                self._fit_2d_revision = None
-                self._fit_2d_generation = None
-                self._fit_2d_live_refresh_pending = False
-                self._set_fit_running(False, multi=True)
-                self._update_full_fit_saveable()
-                self._flush_fit_2d_sequence_param_plot(force=True)
+            if final_idx is not None:
+                self._sync_fit_2d_sequence_view(
+                    final_idx, mark_fit_stale=self._result_ds_full[final_idx] is None
+                )
+            if self._serialized_fit_result_blob is None:
+                self._cache_fit_result_payload()
+            self._flush_fit_2d_sequence_param_plot(force=True, notify=False)
+            self._fit_2d_total = 0
+            self._notify_data_changed()
         except Exception:
             self._fit_errored(
                 erlab.interactive.utils._format_traceback(traceback.format_exc())
             )
         finally:
+            self._fit_running_multi = False
+            self._fit_2d_indices = []
+            self._fit_2d_total = 0
+            self._fit_2d_direction = None
+            self._fit_2d_initial_range = None
+            self._fit_2d_last_completed_idx = None
+            self._fit_2d_last_completed_elapsed = None
+            self._fit_2d_generation = None
+            self._fit_2d_live_refresh_pending = False
+            self._set_fit_running(False, multi=True)
+            self._update_full_fit_saveable()
             self._finish_fit_2d_sequence_history()
 
     def _y_values(self) -> np.ndarray:
@@ -3109,53 +3163,84 @@ class Fit2DTool(Fit1DTool):
         if data.ndim != 2:
             raise ValueError("`data` must be a 2D DataArray")
         self._validate_initial_params_coordinates(data)
-        validated = {"data": data}
-        if "uncertainty" in inputs:
-            uncertainty = inputs["uncertainty"]
-            _validate_uncertainty_input(data, uncertainty)
-            validated["uncertainty"] = uncertainty
-        elif self._direct_weights_full is not None:
-            _validate_weights_input(data, self._direct_weights_full)
-        else:
-            _validate_uncertainty_input(data, self._uncertainty_full)
-        return validated
+        return self._validate_weighting(data, inputs)
 
-    def update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
-        self._validate_initial_params_coordinates(inputs["data"])
-        had_fit = self._last_result_ds is not None
-        status = self._saved_tool_status()
-        old_geom = self.saveGeometry()
-        data = self._data_with_saved_dims(inputs["data"], status.state2d)
-        explicit_uncertainty = inputs.get("uncertainty")
-        direct_weights = (
-            None if explicit_uncertainty is not None else self._direct_weights_full
+    def _bind_calculation_inputs(self, inputs: Mapping[str, xr.DataArray]) -> None:
+        self._data_full = inputs["data"]
+        if "weights" in inputs:
+            self._direct_weights_full = inputs["weights"]
+            self._uncertainty_full = _uncertainty_from_weights(
+                self._direct_weights_full
+            )
+        elif "uncertainty" in inputs:
+            self._uncertainty_full = inputs["uncertainty"]
+        self._load_row_inputs()
+
+    def _restore_before_fit_change(self, status, geom):
+        previous = self._data_full, self._uncertainty_full, self._direct_weights_full
+        rows, blob, fresh = (
+            self._result_ds_full,
+            self._serialized_fit_result_blob,
+            self._fit_is_current,
         )
+
+        def restore() -> None:
+            self._install_fit_data(status, geom, *previous)
+            self._result_ds_full = rows
+            self._serialized_fit_result_blob = blob
+            self._refresh_contents_from_index(mark_fit_stale=not fresh)
+            self._update_param_plot_options()
+            self._update_param_plot()
+
+        return restore
+
+    def _clear_previous_fit(self) -> None:
+        self._invalidate_fit_result_payload()
+        self._result_ds_full = [None] * len(self._result_ds_full)
+        self._refresh_contents_from_index()
+        self._update_param_plot()
+        self._mark_fit_stale()
+
+    def _install_fit_data(self, status, geom, scan, uncertainty, weights) -> None:
         self._rebuild_ui_for_full_data(
-            data,
+            self._data_with_saved_dims(scan, status.state2d),
             self._params.copy(),
-            uncertainty=(
-                explicit_uncertainty
-                if explicit_uncertainty is not None
-                else self._uncertainty_full
-                if direct_weights is None
-                else None
-            ),
-            direct_weights=direct_weights,
+            uncertainty=uncertainty,
+            direct_weights=weights,
         )
         with self._history_suppressed():
             self.tool_status = status
         self._refresh_main_image()
-        self._refresh_contents_from_index()
-        self._update_param_plot()
         self._write_history = True
         self._reset_history_stack()
-        self._mark_fit_stale()
-        self.restoreGeometry(old_geom)
+        self.restoreGeometry(geom)
+
+    def _update_inputs(self, inputs: Mapping[str, xr.DataArray]) -> bool:
+        self._validate_initial_params_coordinates(inputs["data"])
+        had_fit = any(ds is not None for ds in self._result_ds_full)
+        status = self._saved_tool_status()
+        old_geom = self.saveGeometry()
+        if self._source_refreshing:
+            self._retain_before_input_change(
+                status,
+                self._restore_before_fit_change(status, old_geom),
+                current=self._fit_is_current,
+            )
+        self._install_fit_data(
+            status,
+            old_geom,
+            inputs["data"],
+            inputs.get("uncertainty", self._uncertainty_full),
+            None
+            if "uncertainty" in inputs
+            else inputs.get("weights", self._direct_weights_full),
+        )
+        self._clear_previous_fit()
         self._notify_data_changed()
 
-        if had_fit and self.refit_on_source_update_check.isChecked():
+        if had_fit and self._can_recalculate():
             if not self._run_fit():
-                return True
+                return not self._source_refreshing
             if self._source_refreshing:
                 self._defer_source_refresh()
             return False
@@ -3264,7 +3349,11 @@ class Fit2DTool(Fit1DTool):
         erlab.interactive.utils.save_fit_ui(full_ds, parent=self)
 
     def _full_fit_parameter_specs(
-        self, *, warn: bool
+        self,
+        model: lmfit.Model,
+        *,
+        warn: bool,
+        initial: list[lmfit.Parameters] | None = None,
     ) -> dict[str, _ModelFitParameterSpec] | None:
         """Collect one consistent parameter mapping across the selected fit range."""
 
@@ -3273,7 +3362,7 @@ class Fit2DTool(Fit1DTool):
                 self._show_warning(title, text)
 
         if not self._models_match(
-            self._model,
+            model,
             (
                 self._extract_fit_result(result).model
                 for result in self._result_ds_full[self._y_range_slice()]
@@ -3290,10 +3379,10 @@ class Fit2DTool(Fit1DTool):
         param_names: list[str] = []
         param_names_all: list[str] = []
         params_expr: dict[str, str] = {}
-        for k in self._params:
-            param = self._params[k]
+        template = self._params if initial is None else initial[0]
+        for k, param in template.items():
             if param.expr is not None:
-                if self._param_expr_from_hint(param):
+                if self._param_expr_is_from_hint(str(param.name), model):
                     continue
                 params_expr[k] = param.expr
             else:
@@ -3309,13 +3398,13 @@ class Fit2DTool(Fit1DTool):
 
         for i, (params, ds) in enumerate(
             zip(
-                self._params_full[y_range_slice],
+                self._params_full[y_range_slice] if initial is None else initial,
                 self._result_ds_full[y_range_slice],
                 strict=True,
             )
         ):
+            real_index = i + self.y_min_spin.value()
             if ds is None or params is None:
-                real_index = i + self.y_min_spin.value()
                 _warn_user(
                     "Missing Fit",
                     f"No fit result for index {real_index}. Please fit all indices "
@@ -3374,9 +3463,10 @@ class Fit2DTool(Fit1DTool):
             maxs = params_max[name]
             vary: bool = params_vary[name]
 
-            single_value: bool = np.allclose(values, values[0])
-            single_min: bool = np.allclose(mins, mins[0])
-            single_max: bool = np.allclose(maxs, maxs[0])
+            # Even small differences can affect a propagated initial value.
+            single_value = all(value == values[0] for value in values)
+            single_min = all(value == mins[0] for value in mins)
+            single_max = all(value == maxs[0] for value in maxs)
 
             minimum: float | tuple[float, ...] | None
             maximum: float | tuple[float, ...] | None
@@ -3640,7 +3730,7 @@ class Fit2DTool(Fit1DTool):
         data_name, model_name, lines = self._make_model_code(
             input_name or self._data_name_full
         )
-        parameters = self._full_fit_parameter_specs(warn=warn)
+        parameters = self._full_fit_parameter_specs(self._model, warn=warn)
         if parameters is None:
             return ""
 
@@ -3774,11 +3864,11 @@ class Fit2DTool(Fit1DTool):
     ) -> str | None:
         if self._uncertainty_full is None or self._direct_weights_full is not None:
             return None
-        uncertainty_name = self._copy_uncertainty_name(data_name, model_name)
+        uncertainty_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
             lines.append(
                 f"{uncertainty_name} = "
-                f"({self._uncertainty_name}).broadcast_like({data_name})"
+                f"({self._weighting_input_name}).broadcast_like({data_name})"
             )
         uncertainty_name = self._full_copy_fit_data_name(
             uncertainty_name,
@@ -3810,9 +3900,9 @@ class Fit2DTool(Fit1DTool):
     ) -> str | None:
         if self._direct_weights_full is None:
             return None
-        weights_name = self._copy_weights_name(data_name, model_name)
+        weights_name = self._copy_weighting_name(data_name, model_name)
         if lines is not None:
-            lines.append(f"{weights_name} = {self._direct_weights_name}")
+            lines.append(f"{weights_name} = {self._weighting_input_name}")
 
         fit_ranges = self._selected_fit_ranges()
         common_fit_range = (
@@ -3944,18 +4034,15 @@ class Fit2DTool(Fit1DTool):
         return prelude or None
 
     def _figure_fit_provenance(self) -> ToolProvenanceSpec | None:
-        from erlab.interactive.imagetool._provenance._operations import (
-            ScriptCodeOperation,
-        )
+        from erlab._provenance._operations import ScriptCodeOperation
 
         selection = erlab.interactive.utils.format_kwargs(
             {self._y_dim_name: self._current_idx}
         )
-        primary = f"{self._primary_input or self._data_name_full}.isel({selection})"
+        primary = f"{self.primary_input or self._data_name_full}.isel({selection})"
         provenance = self._build_script_provenance(
             Fit1DTool.COPY_PROVENANCE,
             data=None,
-            script_inputs=self._script_inputs,
             primary_input=primary,
         )
         if provenance is None:
@@ -3967,17 +4054,17 @@ class Fit2DTool(Fit1DTool):
         if self._uncertainty_full is not None and self._direct_weights_full is None:
             # Broadcast before selecting so scalar and one-dimensional errors work.
             code = code.replace(
-                f"({self._uncertainty_name}).broadcast_like(input_data)",
-                f"({self._uncertainty_name}).broadcast_like("
-                f"{self._primary_input or self._data_name_full}).isel({selection})",
+                f"({self._weighting_input_name}).broadcast_like(input_data)",
+                f"({self._weighting_input_name}).broadcast_like("
+                f"{self.primary_input or self._data_name_full}).isel({selection})",
             )
         if (
             self._direct_weights_full is not None
             and self._y_dim_name in self._direct_weights_full.dims
         ):
             code = code.replace(
-                f"= {self._direct_weights_name}\n",
-                f"= ({self._direct_weights_name}).isel({selection})\n",
+                f"= {self._weighting_input_name}\n",
+                f"= ({self._weighting_input_name}).isel({selection})\n",
             )
         return provenance.model_copy(
             update={
@@ -4008,7 +4095,7 @@ class Fit2DTool(Fit1DTool):
         )
 
         name = _source_alias_candidate(
-            self._data_full.rename(self._primary_input or self._data_name_full)
+            self._data_full.rename(self.primary_input or self._data_name_full)
         )
         return f"{name or 'spectra'}_parameters"
 
@@ -4031,31 +4118,47 @@ class Fit2DTool(Fit1DTool):
         self._flush_restore_work()
         if not self.has_figure_parameter_source():
             raise ValueError("Completed fits are required to plot fit parameters")
-        indices = list(range(len(self._result_ds_full)))[self._y_range_slice()]
-        parameters = self._fit_result_params_list(
-            [self._result_ds_full[index] for index in indices]
-        )
-        names = list(
-            dict.fromkeys(name for params in parameters if params for name in params)
-        )
-        values = np.full((len(indices), len(names)), np.nan)
-        errors = np.full_like(values, np.nan)
-        for row, params in enumerate(parameters):
-            if params is None:
-                continue
-            for column, name in enumerate(names):
-                if name in params:
-                    values[row, column] = self._parameter_value(params[name])
-                    stderr = params[name].stderr
-                    if stderr is not None and np.isfinite(stderr) and stderr > 0:
-                        errors[row, column] = stderr
-        data = xr.Dataset(
-            {
-                "modelfit_coefficients": ((self._y_dim_name, "param"), values),
-                "modelfit_stderr": ((self._y_dim_name, "param"), errors),
-            },
-            coords={self._y_dim_name: self._y_values()[indices], "param": names},
-        )
+        if (node := self._managed_node) is not None:
+            table, spec = node.manager._operations.preview_snapshot(node)
+            if self._parameter_range() is not None:
+                selection = IselOperation(
+                    kwargs={self._y_dim_name: self._y_range_slice()}
+                )
+                table = selection.apply(table)
+                if spec is not None:
+                    spec = spec.append_operations(selection)
+            use_graph = True
+        else:
+            use_graph = self._uses_parameter_graph()
+            selected = self._y_range_slice()
+            results = self._result_ds_full[selected]
+            table = recorded_fit.parameter_table(
+                self._data_full,
+                self._y_dim_name,
+                selected,
+                self._fit_result_params_list(self._result_ds_full),
+            )
+            if table is None:
+                raise ValueError("The selected rows do not contain a fitted parameter")
+            spec = None
+            if use_graph and all(row is not None for row in results):
+                operations = self._accepted_fit_operations(results)
+                if operations:
+                    spec = self._model_fit_provenance(operations)
+
+        # A parameter may only occur in rows outside the selected range.
+        table = table.dropna(table.dims[-2], how="all")
+        data = erlab.analysis.fit.parameter_dataset(table)
+        if use_graph:
+            return FigureFitParameterSourceSnapshot(
+                data,
+                None
+                if spec is None
+                else erlab.interactive.utils._model_dump_json(spec),
+            )
+
+        # Older fits, custom models and direct weights replay a full fit dataset.
+        indices = range(len(self._result_ds_full))[self._y_range_slice()]
         provenance = None
         if self._fit_is_current and all(
             (result := self._result_ds_full[index]) is not None
@@ -4086,7 +4189,7 @@ class Fit2DTool(Fit1DTool):
         )
 
         name = _source_alias_candidate(
-            self._data.rename(self._primary_input or self._data_name_full)
+            self._data.rename(self.primary_input or self._data_name_full)
         )
         return f"{name or 'spectrum'}_fit_{self._current_idx}"
 
@@ -4155,7 +4258,7 @@ class Fit2DTool(Fit1DTool):
             else self._result_ds_full[typing.cast("int", index)]
         )
         return self._figure_fit_snapshot_from_dataset(
-            typing.cast("xr.Dataset", result_ds)
+            typing.cast("xr.Dataset", result_ds), typing.cast("int", index)
         )
 
     def current_provenance_spec(
@@ -4178,10 +4281,6 @@ class Fit2DTool(Fit1DTool):
         return self._copy_provenance_code(
             self._resolve_script_provenance(self.COPY_PROVENANCE)
         )
-
-    @QtCore.Slot()
-    def _copy_code_full(self) -> str:
-        return self.copy_code()
 
     @QtCore.Slot()
     def copy_code_1d(self) -> str:
@@ -4289,10 +4388,13 @@ class Fit2DTool(Fit1DTool):
 
     def _parameter_model_fit_operation(
         self,
-        param_name: str,
+        param_name: str | None,
         *,
         stderr: bool,
         for_weighted_fit: bool = False,
+        model: lmfit.Model,
+        initial: list[lmfit.Parameters] | None = None,
+        submitted: Mapping[str, typing.Any] | None = None,
     ) -> ModelFitOperation | None:
         if self._direct_weights_full is not None:
             return None
@@ -4301,21 +4403,16 @@ class Fit2DTool(Fit1DTool):
             if not self._uncertainty_is_script_input():
                 return None
             weighting = "uncertainty"
-        elif for_weighted_fit:
-            return None
-        model_choice = self._infer_model_choice(self._model)
+        model_choice = self._infer_model_choice(model)
         if model_choice not in ModelFitOperation.supported_models:
             return None
-        parameters = self._full_fit_parameter_specs(warn=False)
+        parameters = self._full_fit_parameter_specs(model, warn=False, initial=initial)
         if parameters is None:
             return None
         fit_ranges = self._selected_fit_ranges()
         if fit_ranges is not None and self._common_fit_range(fit_ranges) is None:
             return None
-        registry = self._model_option_registry()
-        model_kwargs = (
-            registry[model_choice]["kwargs"]() if model_choice in registry else {}
-        )
+        model_kwargs = fit_serialization.builtin_model_kwargs(model_choice, model.func)
         fit_range = self._recorded_common_fit_range()
         uncertainty_dims = (
             self._uncertainty_full.dims
@@ -4336,19 +4433,26 @@ class Fit2DTool(Fit1DTool):
             if stderr
             else "value"
         )
+        if submitted is None:
+            submitted = {
+                "method": self.method_combo.currentText(),
+                "max_nfev": self.nfev_spin.value(),
+                "normalize_mean": self.normalize_check.isChecked(),
+                "scale_covar": self.scale_covar_check.isChecked(),
+            }
         return ModelFitOperation(
             fit_dim=self._coord_name,
             model=model_choice,
-            model_kwargs=model_kwargs,
+            model_kwargs=typing.cast("dict[Hashable, typing.Any]", model_kwargs),
             parameters=parameters,
-            method=self.method_combo.currentText(),
-            max_nfev=self.nfev_spin.value() or None,
+            method=submitted["method"],
+            max_nfev=submitted["max_nfev"] or None,
             parameter=param_name,
             output=output,
             broadcast_dim=self._y_dim_name,
-            normalize=self.normalize_check.isChecked(),
+            normalize=submitted["normalize_mean"],
             weighting=weighting,
-            scale_covar=self.scale_covar_check.isChecked(),
+            scale_covar=submitted["scale_covar"],
             uncertainty_sel=uncertainty_sel,
             uncertainty_isel=(
                 {self._y_dim_name: self._y_range_slice()}
@@ -4427,49 +4531,25 @@ class Fit2DTool(Fit1DTool):
         data: xr.DataArray,
     ) -> ToolProvenanceSpec | None:
         del data
+        if self._uses_parameter_graph():
+            operations = self._accepted_fit_operations(
+                self._result_ds_full[self._y_range_slice()],
+                param_name=param_name,
+                stderr=stderr,
+                for_weighted_fit=for_weighted_fit,
+            )
+            return self._model_fit_provenance(operations) if operations else None
         input_name = self.primary_input or self._data_name_full
         seed_code = f"derived = {input_name}"
         model_fit = self._parameter_model_fit_operation(
             param_name,
+            model=self._model,
             stderr=stderr,
             for_weighted_fit=for_weighted_fit,
         )
         assign = "parameter_stderr" if stderr else "parameter_values"
         if model_fit is not None:
-            operations: list[ToolProvenanceOperation] = []
-            fit_range = self._recorded_common_fit_range()
-            if fit_range is not None and not self._fit_range_is_full(fit_range):
-                operations.append(
-                    SelOperation(
-                        kwargs={self._coord_name: self._fit_range_slice(fit_range)}
-                    )
-                )
-            operations.extend(
-                (
-                    IselOperation(kwargs={self._y_dim_name: self._y_range_slice()}),
-                    model_fit,
-                )
-            )
-            if model_fit.weighting == "none":
-                return script(
-                    *operations,
-                    start_label="Start from current fit-tool input data",
-                    seed_code=seed_code,
-                    active_name=assign,
-                    script_inputs=self.script_inputs,
-                )
-            return recipe(
-                *(ReplayStep(operation=operation) for operation in operations[:-1]),
-                ReplayStep(
-                    operation=model_fit,
-                    input_bindings={"uncertainty": self._uncertainty_name},
-                ),
-                start_label="Start from current fit-tool input data",
-                active_name=assign,
-                script_inputs=self.script_inputs,
-                primary_input=input_name,
-            )
-
+            return self._model_fit_provenance(self._model_fit_operations(model_fit))
         fallback = self._parameter_output_script_operation(
             param_name,
             stderr=stderr,
@@ -4484,6 +4564,58 @@ class Fit2DTool(Fit1DTool):
             seed_code=seed_code,
             active_name=assign,
             script_inputs=self.script_inputs,
+        )
+
+    def _model_fit_operations(
+        self, model_fit: ModelFitOperation
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        operations: list[ToolProvenanceOperation] = []
+        fit_range = self._recorded_common_fit_range()
+        if fit_range is not None and not self._fit_range_is_full(fit_range):
+            operations.append(
+                SelOperation(
+                    kwargs={self._coord_name: self._fit_range_slice(fit_range)}
+                )
+            )
+        operations.append(
+            IselOperation(kwargs={self._y_dim_name: self._y_range_slice()})
+        )
+        if self._y_dim_name not in self._data_full.coords:
+            # Fit2D plots the original row numbers even after cropping.
+            operations.append(
+                AssignCoord1DOperation(
+                    coord_name=self._y_dim_name,
+                    dim=self._y_dim_name,
+                    values=self._y_values()[self._y_range_slice()],
+                )
+            )
+        return (*operations, model_fit)
+
+    def _model_fit_provenance(
+        self, operations: tuple[ToolProvenanceOperation, ...]
+    ) -> ToolProvenanceSpec:
+        input_name = self.primary_input or self._data_name_full
+        seed_code = f"derived = {input_name}"
+        model_fit = typing.cast("ModelFitOperation", operations[-1])
+        assign = model_fit.preferred_replay_output_name()
+        if not model_fit.input_slots():
+            return script(
+                *operations,
+                start_label="Start from current fit-tool input data",
+                seed_code=seed_code,
+                active_name=assign,
+                script_inputs=self.script_inputs,
+            )
+        return recipe(
+            *(ReplayStep(operation=operation) for operation in operations[:-1]),
+            ReplayStep(
+                operation=model_fit,
+                input_bindings={"uncertainty": self._weighting_input_name},
+            ),
+            start_label="Start from current fit-tool input data",
+            active_name=assign,
+            script_inputs=self.script_inputs,
+            primary_input=input_name,
         )
 
     def _parameter_values_output_data(self) -> xr.DataArray | None:

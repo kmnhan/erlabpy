@@ -635,6 +635,17 @@ def _load_script_bytes(
     )
 
 
+def _read_script_source(path: os.PathLike[str] | str) -> tuple[pathlib.Path, bytes]:
+    source_path = pathlib.Path(path).expanduser().resolve()
+    try:
+        source = source_path.read_bytes()
+    except OSError as error:
+        raise ExtensionImportError(
+            f"Could not read extension source: {error}"
+        ) from error
+    return source_path, source
+
+
 def load_script(
     path: os.PathLike[str] | str,
     *,
@@ -678,13 +689,7 @@ def load_script(
     >>> tuple(loaded.erlab.routines)  # doctest: +SKIP
     ('normalize',)
     """
-    source_path = pathlib.Path(path).expanduser().resolve()
-    try:
-        source = source_path.read_bytes()
-    except OSError as error:
-        raise ExtensionImportError(
-            f"Could not read extension source: {error}"
-        ) from error
+    source_path, source = _read_script_source(path)
     return _load_script_bytes(
         source,
         source_path,
@@ -738,14 +743,14 @@ def _resolve_from_registered_backends(
     raise _RegisteredScriptUnavailable("missing-source")
 
 
-def _resolve_registered_capability(
+def _registered_source(
     script_name: str,
     source_hash: str,
     kind: typing.Literal["routine", "loader"],
     capability_id: str,
-) -> Callable[..., typing.Any]:
+) -> _RegisteredScriptCapability:
     try:
-        reference = _resolve_from_registered_backends(
+        return _resolve_from_registered_backends(
             script_name,
             kind,
             capability_id,
@@ -756,13 +761,6 @@ def _resolve_registered_capability(
             f"Registered script capability {script_name}:{capability_id} is "
             f"unavailable: {error.status}"
         ) from error
-    loaded = _load_script_bytes(
-        reference.source_bytes,
-        reference.registered_path,
-        expected_source_hash=reference.source_hash,
-    )
-    entries = loaded.erlab.routines if kind == "routine" else loaded.erlab.loaders
-    return entries[capability_id][1]
 
 
 def _registered_script_capability_status(
@@ -804,6 +802,25 @@ def _resolve_registered_script_capability(
         ) from error
 
 
+def _execution_source(
+    script: os.PathLike[str] | str | None,
+    registered_script: str | None,
+    source_hash: str | None,
+    kind: typing.Literal["routine", "loader"],
+    capability_id: str,
+) -> tuple[pathlib.Path, bytes]:
+    if script is not None and registered_script is not None:
+        raise ValueError("script and registered_script cannot both be supplied")
+    if script is not None:
+        return _read_script_source(script)
+    if registered_script is None or source_hash is None:
+        raise ExtensionNotFoundError(
+            "script or both registered_script and source_hash are required"
+        )
+    reference = _registered_source(registered_script, source_hash, kind, capability_id)
+    return reference.registered_path, reference.source_bytes
+
+
 def run_routine(
     data: xr.DataArray,
     *,
@@ -812,6 +829,7 @@ def run_routine(
     registered_script: str | None = None,
     source_hash: str | None = None,
     parameters: Mapping[str, typing.Any] | None = None,
+    execution_options: Mapping[str, bool | str] | None = None,
 ) -> xr.DataArray:
     """Run one decorated routine without manager or Qt knowledge.
 
@@ -828,12 +846,19 @@ def run_routine(
     script
         Python source file. This is optional when a manager catalog resolver exists.
     registered_script
-        Registered Python script filename.
+        Registered Python script filename. Registered scripts run in a separate
+        process with the submitted xarray settings.
     source_hash
         Required source SHA-256 hash for catalog-based replay. You can also use it to
         verify a direct script.
     parameters
         User parameter values.
+    execution_options
+        Xarray calculation settings for a recorded routine. When supplied,
+        the routine runs in a separate process. Deferred result chunks also use
+        these settings when read.
+
+        .. versionadded:: 3.31.0
 
     Returns
     -------
@@ -864,27 +889,41 @@ def run_routine(
     """
     if not isinstance(data, xr.DataArray):
         raise TypeError("data must be an xarray.DataArray")
-    if script is not None and registered_script is not None:
-        raise ValueError("script and registered_script cannot both be supplied")
-    if script is None:
-        if registered_script is None or source_hash is None:
-            raise ExtensionNotFoundError(
-                "script or both registered_script and source_hash are required"
-            )
-        func = _resolve_registered_capability(
-            registered_script, source_hash, "routine", routine_id
+    path, source = _execution_source(
+        script, registered_script, source_hash, "routine", routine_id
+    )
+    if registered_script is not None or execution_options is not None:
+        from erlab._provenance._settings import ExecutionSettings
+        from erlab.extensions._routine import run_recorded_routine
+
+        return run_recorded_routine(
+            data,
+            source=source,
+            path=path,
+            source_hash=source_hash,
+            routine_id=routine_id,
+            parameters=parameters or {},
+            settings=ExecutionSettings.capture()
+            if execution_options is None
+            else ExecutionSettings.from_options(execution_options),
+            defer=registered_script is None,
         )
-    else:
-        loaded = load_script(
-            script,
-            expected_source_hash=source_hash,
-        )
-        entry = loaded.erlab.routines.get(routine_id)
-        if entry is None:
-            raise ExtensionNotFoundError(f"Routine {routine_id!r} was not found")
-        func = entry[1]
+    loaded = _load_script_bytes(source, path, expected_source_hash=source_hash)
+    return _invoke_routine(loaded, data, routine_id, parameters or {})
+
+
+def _invoke_routine(
+    loaded: LoadedScript,
+    data: xr.DataArray,
+    routine_id: str,
+    parameters: Mapping[str, typing.Any],
+) -> xr.DataArray:
+    entry = loaded.erlab.routines.get(routine_id)
+    if entry is None:
+        raise ExtensionNotFoundError(f"Routine {routine_id!r} was not found")
+    func = entry[1]
     try:
-        values = _coerce_call_parameters(func, parameters or {})
+        values = _coerce_call_parameters(func, parameters)
         result = func(data, **values)
     except Exception as error:
         raise ExtensionExecutionError(
@@ -906,6 +945,7 @@ def run_loader(
     registered_script: str | None = None,
     source_hash: str | None = None,
     parameters: Mapping[str, typing.Any] | None = None,
+    execution_options: Mapping[str, bool | str] | None = None,
 ) -> xr.DataArray | xr.Dataset | xr.DataTree:
     """Run one decorated loader without manager or Qt knowledge.
 
@@ -918,12 +958,17 @@ def run_loader(
     script
         Direct Python source path.
     registered_script
-        Registered Python script filename.
+        Registered Python script filename. Registered scripts run in a separate
+        process with the submitted xarray settings.
     source_hash
         Required source SHA-256 hash for catalog-based replay. You can also use it to
         verify a direct script.
     parameters
         Loader parameter values.
+    execution_options
+        Xarray calculation options to apply when importing the script, loading
+        the file and computing lazy results. Supplying options also runs a direct
+        script in a separate process.
 
     Returns
     -------
@@ -950,28 +995,42 @@ def run_loader(
     ...     loader_id="load_scan",
     ... )
     """
-    if script is not None and registered_script is not None:
-        raise ValueError("script and registered_script cannot both be supplied")
-    if script is None:
-        if registered_script is None or source_hash is None:
-            raise ExtensionNotFoundError(
-                "script or both registered_script and source_hash are required"
-            )
-        func = _resolve_registered_capability(
-            registered_script, source_hash, "loader", loader_id
+    source_path, source = _execution_source(
+        script, registered_script, source_hash, "loader", loader_id
+    )
+    if registered_script is not None or execution_options is not None:
+        from erlab._provenance._settings import ExecutionSettings
+        from erlab.extensions._routine import _load, run_stored_python
+
+        return run_stored_python(
+            ExecutionSettings.capture()
+            if execution_options is None
+            else ExecutionSettings.from_options(execution_options),
+            _load,
+            source,
+            source_path,
+            source_hash,
+            loader_id,
+            pathlib.Path(path),
+            parameters or {},
+            defer=registered_script is None,
         )
-    else:
-        loaded = load_script(
-            script,
-            expected_source_hash=source_hash,
-        )
-        entry = loaded.erlab.loaders.get(loader_id)
-        if entry is None:
-            raise ExtensionNotFoundError(f"Loader {loader_id!r} was not found")
-        func = entry[1]
+    loaded = _load_script_bytes(source, source_path, expected_source_hash=source_hash)
+    entry = loaded.erlab.loaders.get(loader_id)
+    if entry is None:
+        raise ExtensionNotFoundError(f"Loader {loader_id!r} was not found")
+    return _invoke_loader(entry[1], loader_id, pathlib.Path(path), parameters or {})
+
+
+def _invoke_loader(
+    func: Callable[..., typing.Any],
+    loader_id: str,
+    path: pathlib.Path,
+    parameters: Mapping[str, typing.Any],
+) -> xr.DataArray | xr.Dataset | xr.DataTree:
     try:
-        values = _coerce_call_parameters(func, parameters or {})
-        result = func(pathlib.Path(path), **values)
+        values = _coerce_call_parameters(func, parameters)
+        result = func(path, **values)
     except Exception as error:
         raise ExtensionExecutionError(
             f"Loader {loader_id!r} failed: {error}"

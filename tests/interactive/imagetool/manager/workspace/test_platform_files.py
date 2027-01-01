@@ -17,6 +17,7 @@ import erlab.interactive.imagetool.manager._workspace._file_copy as workspace_fi
 import erlab.interactive.imagetool.manager._workspace._storage as workspace_storage
 import erlab.interactive.imagetool.manager._workspace._store as workspace_store
 from erlab.interactive import _persistence_constants
+from tests.interactive.imagetool.manager.workspace._support import write_image
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux FICLONE")
@@ -197,8 +198,10 @@ def test_platform_workspace_copy_survives_source_removal(tmp_path, use_seed):
     ).reshape(2, 3)
     with workspace_store.WorkspaceStore(source, create=True) as source_store:
         with source_store.write_session() as source_h5:
-            source_h5.require_group(object_path).create_dataset(
-                "data", data=bits.view(np.float64), compression="gzip"
+            write_image(
+                source_h5.require_group(object_path),
+                bits.view(np.float64),
+                compression="gzip",
             )
         source_store.publish(manifest)
         source_id = source_store.workspace_id
@@ -225,13 +228,21 @@ def test_platform_workspace_copy_survives_source_removal(tmp_path, use_seed):
                     "image"
                 ]
             np.testing.assert_array_equal(
-                source_h5[object_path]["data"][()].view(np.uint64), bits
+                source_h5[object_path][_persistence_constants.ITOOL_DATA_NAME][()].view(
+                    np.uint64
+                ),
+                bits,
             )
     source.unlink()
     with h5py.File(target, "r+") as target_h5:
         np.testing.assert_array_equal(
-            target_h5[object_path]["data"][()].view(np.uint64), bits
+            target_h5[object_path][_persistence_constants.ITOOL_DATA_NAME][()].view(
+                np.uint64
+            ),
+            bits,
         )
-        target_h5[object_path]["data"][0, 0] = 42.0
+        target_h5[object_path][_persistence_constants.ITOOL_DATA_NAME][0, 0] = 42.0
     with h5py.File(target, "r") as target_h5:
-        assert target_h5[object_path]["data"][0, 0] == 42.0
+        assert (
+            target_h5[object_path][_persistence_constants.ITOOL_DATA_NAME][0, 0] == 42.0
+        )

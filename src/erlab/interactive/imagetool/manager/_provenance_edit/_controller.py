@@ -2,34 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
-import functools
 import pathlib
 import traceback
 import typing
 import warnings
+from concurrent.futures import CancelledError
 
-import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
 import erlab.interactive.imagetool.slicer
 import erlab.interactive.utils
-from erlab.interactive._code_trust import issue_complete_execution_capability
-from erlab.interactive.imagetool import dialogs
-from erlab.interactive.imagetool._provenance._execution import (
-    file_load_source_status,
-    replay_file_provenance,
-    replay_script_provenance,
-    script_provenance_replayable,
-)
-from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraphError,
-    ResolvedReplayInput,
-)
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Application, FileLoad, HistoryChange
+from erlab._provenance._files import _describe_file_load
+from erlab._provenance._model import (
     DerivationEntry,
-    ReplayStep,
     ScriptInput,
     ToolProvenanceOperation,
     ToolProvenanceSpec,
@@ -37,74 +26,75 @@ from erlab.interactive.imagetool._provenance._model import (
     _ProvenanceOperationBlockRef,
     _ProvenanceReorderSection,
     _ProvenanceStepRef,
-    compose_display_provenance,
-    compose_full_provenance,
-    full_data,
-    iter_operation_refs,
-    require_live_source_spec,
+    failure_message,
+    operation_block_ref,
+    operation_context,
     restamp_operation_groups,
-    script,
-    script_input_dependency_refs,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    AffineCoordOperation,
+from erlab._provenance._operations import (
     ConcatOperation,
-    DivideByCoordOperation,
     ExtensionRoutineOperation,
-    GaussianFilterOperation,
     InterpolationFromInputOperation,
     InterpolationOperation,
-    NormalizeOperation,
     ScriptCodeOperation,
     ShiftFromInputOperation,
-    SortByOperation,
 )
-from erlab.interactive.imagetool._provenance._trust import (
-    provenance_code_trust_entries,
-    script_replay_source_input_names,
+from erlab._provenance._records import DisplayFilter
+from erlab._provenance._revisions import _same_bound_provenance
+from erlab._provenance._trust import provenance_code_trust_entries
+from erlab.interactive._code_trust import _ui as trust_ui
+from erlab.interactive._code_trust import (
+    create_manifest,
+    issue_complete_execution_capability,
 )
+from erlab.interactive.imagetool import dialogs
 from erlab.interactive.imagetool.manager._extensions._dialogs import (
     _ExtensionParameterDialog,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._editors import (
-    _NATIVE_TERMINAL_CURRENT_DATA_EDITORS,
     _ConcatOperationEditDialog,
+    _dialog_class_for_operation,
     _dialog_match_for_operation_ref,
+    _edited_step_operation,
     _OperationDialogMatch,
     _ScriptCodeEditDialog,
     _uneditable_operation_reason,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._files import (
-    _file_load_edit_active_name,
     _file_not_found_path_from_exception,
     _FileLoadBatchPeer,
     _FileLoadEditDialog,
+    _FileLoaderUnavailableError,
     _iter_exception_chain,
     _loader_summary,
     _missing_source_file_error_from_exception,
     _MissingProvenanceSourceFileError,
     _normalized_path,
-    _replace_file_load_fields,
     _same_replay_loader,
 )
 from erlab.interactive.imagetool.manager._provenance_edit._reorder import (
     _ProvenanceReorderDialog,
 )
-from erlab.interactive.imagetool.manager._revisions import _same_bound_provenance
 from erlab.interactive.imagetool.manager._widgets import (
-    _ProvenanceReplayResult,
     _TrustedProvenanceReplayCancelled,
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
-    import xarray as xr
-
+    from erlab._code_trust import CodeTrustEntry
+    from erlab._provenance import DataRevision
+    from erlab._provenance._checkpoint import FileReads
+    from erlab._provenance._document import SelectedSteps
+    from erlab._provenance._execution import ReplayResult
+    from erlab._provenance._graph import PreparedEdit
+    from erlab._provenance._records import DeclaredInput
+    from erlab._provenance._revisions import _BoundProvenanceRevision
     from erlab.extensions import RoutineDescriptor
-    from erlab.interactive._code_trust._core import CodeTrustEntry
+    from erlab.interactive.imagetool.manager._extensions._execution import (
+        _ReplaySourceCapture,
+    )
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _BoundProvenanceRevision
     from erlab.interactive.imagetool.manager._wrapper import (
         _ImageToolWrapper,
         _ManagedWindowNode,
@@ -112,33 +102,12 @@ if typing.TYPE_CHECKING:
 
 
 @dataclasses.dataclass(frozen=True)
-class _ValidatedProvenanceEdit:
-    node: _ImageToolWrapper | _ManagedWindowNode
-    scope: typing.Literal["display", "source"]
-    data: xr.DataArray
-    spec: ToolProvenanceSpec
-    filter_operation: ToolProvenanceOperation | None
-    replace_filter: bool = False
-    recorded_revision: _BoundProvenanceRevision | None = None
-    replay_result: _ProvenanceReplayResult | None = None
-
-
-@dataclasses.dataclass(frozen=True)
 class _ProvenanceReorderSession:
     node_uid: str
-    scope: typing.Literal["display", "source"]
-    spec: ToolProvenanceSpec
+    scope: typing.Literal["display", "source", "graph"]
+    spec: ToolProvenanceSpec | None
     sections: tuple[_ProvenanceReorderSection, ...]
-    node_snapshot_token: str
-    parent_snapshot_token: str | None
-    dependency_snapshot_tokens: tuple[
-        tuple[
-            str,
-            typing.Literal["source", "displayed"],
-            str | None,
-        ],
-        ...,
-    ]
+    versions: tuple[DeclaredInput, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,16 +116,7 @@ class _ProvenanceRowSession:
     row: _ProvenanceDisplayRow
     root_spec: ToolProvenanceSpec
     provenance_revision: int
-    node_snapshot_token: str
-    parent_snapshot_token: str | None
-    dependency_snapshot_tokens: tuple[
-        tuple[
-            str,
-            typing.Literal["source", "displayed"],
-            str | None,
-        ],
-        ...,
-    ]
+    versions: tuple[DeclaredInput, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -196,80 +156,23 @@ class _ProvenanceEditController:
         self._manager = manager
 
     def _input_owning_row(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        row: _ProvenanceDisplayRow,
+        self, node: _ImageToolWrapper | _ManagedWindowNode, row: _ProvenanceDisplayRow
     ) -> ScriptInput | None:
         if not row.script_input_path:
             return None
-        root = self._root_display_spec_for_row(node, row, passive=True)
-        if root is None:
-            return None
-        parent = root
-        follow_source = True
-        for depth, index in enumerate(row.script_input_path):
-            if not 0 <= index < len(parent.replay_inputs):
-                return None
-            owner = parent.replay_inputs[index]
-            follow_source = follow_source and owner.follow_source
-            if depth == len(row.script_input_path) - 1:
-                return owner.model_copy(update={"follow_source": follow_source})
-            nested = owner.resolved_provenance_spec()
-            if nested is None:
-                return None
-            parent = nested
-        return None  # pragma: no cover - an empty path returns above.
+        return self._manager._provenance_revisions.history_owner(
+            self._root_display_spec_for_row(node, row, passive=True),
+            row.script_input_path,
+        )
 
+    @staticmethod
     def _checkpoint_revert_candidate(
-        self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         row: _ProvenanceDisplayRow,
         recorded: _BoundProvenanceRevision,
     ) -> _ProvenanceCandidate:
-        spec = recorded.provenance_spec
-        owner = self._input_owning_row(node, row)
-        store = self._manager._provenance_revisions
-        pinned_recipe = (
-            spec is not None
-            and spec.kind == "script"
-            and spec.seed_code is None
-            and spec.file_load_source is None
-            and bool(spec.replay_inputs)
-            and all(
-                not item.follow_source
-                and item.revision_id is not None
-                and store.has_data(item.revision_id)
-                and (
-                    item.source_spec is None
-                    or (
-                        item.resolved_revision_id is not None
-                        and store.has_data(item.resolved_revision_id)
-                    )
-                )
-                for item in spec.replay_inputs
-            )
-        )
-        if owner is not None and not owner.follow_source and not pinned_recipe:
-            spec = script(
-                start_label="Use saved input",
-                active_name=owner.name,
-                root_input=owner.model_copy(
-                    update={
-                        "revision_id": recorded.revision_id,
-                        "resolved_revision_id": None,
-                        "source_spec": None,
-                        "fallback_role": "raw",
-                        "provenance_spec": None
-                        if spec is None
-                        else spec.model_dump(mode="json"),
-                    }
-                ),
-            )
         return _ProvenanceCandidate(
-            node=node,
-            scope=row.scope,
-            spec=spec or full_data(),
-            recorded_revision=recorded,
+            node, row.scope, recorded.restore_program, recorded_revision=recorded
         )
 
     def _recorded_revision_for_row(
@@ -279,51 +182,16 @@ class _ProvenanceEditController:
     ) -> _BoundProvenanceRevision | None:
         if not row.on_primary_chain or row.replay_ref is None:
             return None
-        store = self._manager._provenance_revisions
         spec = self._display_spec_for_row(node, row, passive=True)
         if spec is None:
             return None
-        try:
-            if row.replay_ref.kind == "script_input":
-                index = row.replay_ref.script_input_index
-                if index is None:
-                    return None
-                candidate = spec.replay_inputs[index].resolved_provenance_spec()
-            else:
-                candidate = spec._prefix_through_ref(row.replay_ref)
-            if row.revision_id is not None and store.has_data(row.revision_id):
-                return store.bind(row.revision_id, candidate)
-        except (IndexError, ValueError):
-            return None
-        if candidate is None or row.replay_ref.kind == "script_input":
-            return None
-        owner = self._input_owning_row(node, row)
-        pending = [node.current_revision_id]
-        if owner is not None:
-            pending.extend((owner.revision_id, owner.resolved_revision_id))
-        visited: set[str] = set()
-        while pending:
-            revision_id = pending.pop()
-            if revision_id is None or revision_id in visited:
-                continue
-            visited.add(revision_id)
-            record = store.get(revision_id)
-            if record is None:
-                continue
-            if store.has_data(revision_id):
-                bound_spec: ToolProvenanceSpec | None = candidate
-                if (
-                    record.provenance_spec is None
-                    and candidate.kind in {"full_data", "public_data", "selection"}
-                    and not candidate.operations
-                ):
-                    bound_spec = None
-                try:
-                    return store.bind(revision_id, bound_spec)
-                except ValueError:
-                    pass
-            pending.append(record.primary_revision_id)
-        return None
+        return self._manager._provenance_revisions.history_revision(
+            spec,
+            row.replay_ref,
+            row.revision_id,
+            node.current_revision_id,
+            self._input_owning_row(node, row),
+        )
 
     def _revert_candidate(
         self,
@@ -337,262 +205,88 @@ class _ProvenanceEditController:
                 scope=row.scope,
                 spec=self._root_candidate_for_row(node, row, candidate),
             )
-        unchanged = _ProvenanceCandidate(node=node, scope=row.scope, spec=candidate)
-        owner = self._input_owning_row(node, row)
-        if owner is None or owner.revision_id is None:
-            return unchanged
-        store = self._manager._provenance_revisions
-        source = owner.parsed_source_spec()
-        if source is None or not store.has_data(owner.revision_id):
-            return unchanged
-        if owner.fallback_role == "resolved":
-            record = store.get(owner.revision_id)
-            raw = None if record is None else record.provenance_spec
-        else:
-            raw = owner.parsed_provenance_spec()
-        raw_input = owner.model_copy(
-            update={
-                "source_spec": None,
-                "resolved_revision_id": None,
-                "fallback_role": "raw",
-                "provenance_spec": None if raw is None else raw.model_dump(mode="json"),
-            }
+        restored, bound = self._manager._provenance_revisions.restore_selection(
+            candidate, self._input_owning_row(node, row)
         )
-        for end in range(1, len(source.operations) + 1):
-            relative = source.model_copy(
-                update={"source_operations": source.operations[:end]}
-            )
-            # Restore the saved input, then apply only the relative selection.
-            # Keep its raw fallback and the owner's source-following policy.
-            restored = script(
-                start_label=candidate.start_label or "Restore saved input",
-                active_name=candidate.active_name or "derived",
-                root_input=raw_input,
-                steps=ReplayStep.from_source_spec(relative),
-            )
-            if not (
-                _same_bound_provenance(
-                    compose_full_provenance(raw, relative), candidate
-                )
-                or _same_bound_provenance(restored, candidate)
-            ):
-                continue
-            return _ProvenanceCandidate(
-                node=node,
-                scope=row.scope,
-                spec=restored,
-                restored_input_revision=store.bind(
-                    typing.cast("str", raw_input.revision_id), raw
-                ),
-            )
-        return unchanged
+        return _ProvenanceCandidate(
+            node, row.scope, restored, restored_input_revision=bound
+        )
+
+    def current_input_owner(self, row: _ProvenanceDisplayRow) -> str | None:
+        """Only navigate to a live source if its accepted input still matches."""
+        item = row.recorded_input
+        if item is None:
+            return None
+        owner = self._manager._operations.graph.current_input_owner(item)
+        return owner if owner in self._manager._tool_graph.nodes else None
+
+    def _row_input(self, row: _ProvenanceDisplayRow | None) -> ScriptInput | None:
+        if row is None or self._metadata_node() is None:
+            return None
+        return row.recorded_input
 
     def can_open_input_row(self, row: _ProvenanceDisplayRow | None) -> tuple[bool, str]:
-        node = self._metadata_node()
-        if node is None or row is None:
+        if (item := self._row_input(row)) is None:
             return False, "Select one provenance input."
-        spec = self._root_display_spec_for_row(node, row, passive=True)
-        script_input = self._manager._details_panel._script_input_for_row(spec, row)
-        if script_input is None:
-            return False, "This row is not a provenance input."
-        if not self._manager._lineage_controller._has_recorded_script_input(
-            script_input
-        ):
+        if not self._manager._lineage_controller._has_recorded_script_input(item):
             return False, "This input has no saved data."
         return True, ""
 
     def open_input_row(self, row: _ProvenanceDisplayRow | None) -> None:
-        available, reason = self.can_open_input_row(row)
-        if not available:
-            self._show_unavailable(reason)
+        item = self._row_input(row)
+        if item is None:
+            self._show_unavailable("Select one provenance input.")
             return
-        node = self._metadata_node()
-        if node is None or row is None:
+        operations = self._manager._operations
+        try:
+            if (uid := operations.open_recorded(item)) is not None:
+                self._manager.reveal_nodes((uid,))
+                return
+            data = operations.graph.resolve_recorded_input(item)
+            if data is None:
+                self._show_unavailable("This input has no saved data.")
+                return
+            tool = erlab.interactive.itool(data, manager=False, execute=False)
+            if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
+                return
+            self._manager.add_imagetool(
+                tool,
+                provenance_spec=operations.revisions.input_history(item),
+                show=True,
+                activate=True,
+            )
+        except (CancelledError, _TrustedProvenanceReplayCancelled):
             return
-        spec = self._root_display_spec_for_row(node, row)
-        script_input = self._manager._details_panel._script_input_for_row(spec, row)
-        if script_input is None:
-            return
-        resolved = self._manager._lineage_controller._resolve_recorded_script_input(
-            script_input
-        )
-        if resolved is None:
-            self._show_unavailable("This input has no saved data.")
-            return
-        data, _input = resolved
-        tool = erlab.interactive.itool(data, manager=False, execute=False)
-        if not isinstance(tool, erlab.interactive.imagetool.ImageTool):
-            return
-        self._manager.add_imagetool(
-            tool,
-            provenance_spec=script_input.resolved_provenance_spec(),
-            show=True,
-            activate=True,
-        )
+        except Exception as exc:
+            self._show_failed(
+                "Open Input", exc, text="Could not open the recorded input."
+            )
 
     def _reorder_target(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
     ) -> tuple[
-        typing.Literal["display", "source"],
+        typing.Literal["display", "source", "graph"],
         ToolProvenanceSpec | None,
     ]:
-        if node.parent_uid is not None and node.source_spec is not None:
+        operations = self._manager._operations
+        if operations.current_history(node) is not None and operations.graph.has_recipe(
+            node.uid
+        ):
+            return "graph", None
+        if node.source_spec is not None and node.image_source_uid is not None:
             return "source", node.displayed_source_spec
         return "display", node.displayed_provenance_spec
 
-    def _dependency_snapshot_tokens(
-        self,
-        spec: ToolProvenanceSpec,
-    ) -> tuple[
-        tuple[
-            str,
-            typing.Literal["source", "displayed"],
-            str | None,
-        ],
-        ...,
-    ]:
-        tokens: list[
-            tuple[
-                str,
-                typing.Literal["source", "displayed"],
-                str | None,
-            ]
-        ] = []
-        seen: set[tuple[str, typing.Literal["source", "displayed"]]] = set()
-        for ref in script_input_dependency_refs(
-            spec,
-            resolved_input=self._manager._lineage_controller._has_recorded_script_input,
-        ):
-            key = (ref.node_uid, ref.data_role)
-            if key in seen:
-                continue
-            seen.add(key)
-            dependency = self._manager._tool_graph.nodes.get(ref.node_uid)
-            token = (
-                None
-                if dependency is None
-                else dependency.snapshot_token_for_role(ref.data_role)
-            )
-            tokens.append((ref.node_uid, ref.data_role, token))
-        return tuple(tokens)
-
-    def _reorder_sections(
+    def _program_problem(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         spec: ToolProvenanceSpec,
-    ) -> tuple[_ProvenanceReorderSection, ...]:
-        active_filter_ref = self._active_filter_ref(node, spec)
-        return spec._reorder_sections(
-            fixed_refs=(() if active_filter_ref is None else (active_filter_ref,))
-        )
-
-    def _reorder_replay_unavailable_reason(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        scope: typing.Literal["display", "source"],
-        spec: ToolProvenanceSpec,
+        scope: typing.Literal["display", "source"] = "display",
     ) -> str | None:
-        extension_reason = self._manager._extensions.unavailable_reason_for_node(
-            node.uid
+        return self._manager._operations.graph.program_problem(
+            node.uid, spec, scope=scope
         )
-        if extension_reason is not None:
-            return extension_reason
-        source_status = file_load_source_status(
-            spec,
-            extension_status_resolver=self._manager._extensions.capability_status,
-        )
-        if source_status not in {"no-file-load-source", "loadable"}:
-            return {
-                "missing-file": "The recorded source file is not available.",
-                "no-replay-call": (
-                    "The recorded source does not include replay loader information."
-                ),
-                "missing-loader": "The recorded source loader is not available.",
-                "extension-disabled": "The registered script is disabled.",
-                "extension-approval-required": ("The required script needs approval."),
-                "extension-missing-source": ("The required script is not registered."),
-                "extension-missing-capability": (
-                    "The registered script does not provide this loader."
-                ),
-                "extension-hash-mismatch": (
-                    "The registered script does not match the recorded source hash."
-                ),
-                "extension-unsupported-api": (
-                    "The registered script uses an unsupported extension API version."
-                ),
-                "extension-validation-failed": (
-                    "The registered script loader could not be validated."
-                ),
-            }[source_status]
-
-        if spec.kind == "file":
-            if source_status != "loadable":
-                return "This file provenance does not have a replayable source."
-            return None
-
-        if spec.kind == "script":
-            return self._script_replay_unavailable_reason(node, spec)
-
-        external_input_names = {"data", "derived", "parent_data"}
-        for operation in spec.operations:
-            if not isinstance(operation, ScriptCodeOperation):
-                continue
-            step_spec = self._live_script_step_spec(operation)
-            if not script_provenance_replayable(
-                step_spec,
-                external_input_names=external_input_names,
-                allow_code=True,
-            ):
-                return (
-                    "This live provenance contains recorded code that cannot be "
-                    "replayed."
-                )
-
-        if scope == "source":
-            if (
-                node.parent_uid is None
-                or node.parent_uid not in self._manager._tool_graph.nodes
-            ):
-                return "The parent ImageTool source is no longer available."
-            return None
-        if not node.has_replay_source:
-            return "This live provenance no longer has its parent source data."
-        return None
-
-    def _script_replay_unavailable_reason(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-    ) -> str | None:
-        external_input_names = set(script_replay_source_input_names(spec))
-        if external_input_names and not node.has_replay_source:
-            return "The original replay source is no longer available."
-
-        def resolve_recorded(script_input: ScriptInput) -> ResolvedReplayInput | None:
-            if (
-                script_input.revision_id is not None
-                and self._manager._provenance_revisions.has_data(
-                    script_input.revision_id
-                )
-            ):
-                return ResolvedReplayInput(
-                    typing.cast("xr.DataArray", None), script_input
-                )
-            return None
-
-        if not script_provenance_replayable(
-            spec,
-            external_input_names=external_input_names or None,
-            allow_code=True,
-            live_input_resolver=resolve_recorded,
-        ):
-            return "This provenance contains recorded code that cannot be replayed."
-        return self._manager._lineage_controller._input_resolution_plan(
-            spec.replay_inputs,
-            target_node_uid=node.uid,
-            prefer_recorded_revisions=True,
-        ).unavailable_reason
 
     def can_reorder_steps(self) -> tuple[bool, str]:
         node = self._metadata_node()
@@ -600,14 +294,18 @@ class _ProvenanceEditController:
             return False, "Select an available ImageTool row to reorder provenance."
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         scope, spec = self._reorder_target(node)
-        if spec is None:
+        if scope != "graph" and spec is None:
             return False, "This ImageTool does not have replayable provenance."
-        if not self._reorder_sections(node, spec):
+        if not self._manager._operations.graph.reorder_sections(node.uid, spec):
             return (
                 False,
                 "There are no two movable steps inside the same provenance section.",
             )
-        if reason := self._reorder_replay_unavailable_reason(node, scope, spec):
+        if (
+            scope != "graph"
+            and spec is not None
+            and (reason := self._program_problem(node, spec, scope))
+        ):
             return False, reason
         return True, ""
 
@@ -627,21 +325,15 @@ class _ProvenanceEditController:
             self._show_unavailable(reason)
             return
         scope, spec = self._reorder_target(node)
-        if spec is None:  # pragma: no cover - guarded by can_reorder_steps.
-            self._show_unavailable("No provenance spec is available.")
-            return
-        sections = self._reorder_sections(node, spec)
-        parent_snapshot_token = None
-        if scope == "source":
-            parent_snapshot_token = self._manager._parent_node(node).snapshot_token
+        sections = self._manager._operations.graph.reorder_sections(node.uid, spec)
         session = _ProvenanceReorderSession(
             node_uid=node.uid,
             scope=scope,
             spec=spec,
             sections=sections,
-            node_snapshot_token=node.snapshot_token,
-            parent_snapshot_token=parent_snapshot_token,
-            dependency_snapshot_tokens=self._dependency_snapshot_tokens(spec),
+            versions=self._manager._operations.graph.edit_versions(
+                node.uid, spec, scope
+            ),
         )
         dialog = _ProvenanceReorderDialog(
             sections=sections,
@@ -663,18 +355,15 @@ class _ProvenanceEditController:
         scope, spec = self._reorder_target(node)
         if scope != session.scope or spec != session.spec:
             return None, "The provenance changed while the reorder dialog was open."
-        if node.snapshot_token != session.node_snapshot_token:
-            return None, "The ImageTool data changed while the dialog was open."
-        if session.scope == "source":
-            parent = self._manager._parent_node(node)
-            if parent.snapshot_token != session.parent_snapshot_token:
-                return (
-                    None,
-                    "The parent ImageTool data changed while the dialog was open.",
-                )
-        if self._dependency_snapshot_tokens(spec) != session.dependency_snapshot_tokens:
+        if (
+            self._manager._operations.graph.edit_versions(node.uid, spec, scope)
+            != session.versions
+        ):
             return None, "A provenance input changed while the dialog was open."
-        if self._reorder_sections(node, spec) != session.sections:
+        if (
+            self._manager._operations.graph.reorder_sections(node.uid, spec)
+            != session.sections
+        ):
             return (
                 None,
                 "The available provenance steps changed while the dialog was open.",
@@ -698,16 +387,30 @@ class _ProvenanceEditController:
 
         dialog.set_busy(True)
         try:
-            candidate = session.spec._reorder_operation_blocks(
-                session.sections,
-                dialog.reorder_plan(),
-            )
-            self._validate_and_replace(
-                node,
-                session.scope,
-                candidate,
-                where="validating the reordered provenance",
-            )
+            plan = dialog.reorder_plan()
+            graph = self._manager._operations.graph
+            if session.scope == "graph":
+                graph.change_history(
+                    (
+                        HistoryChange(
+                            node.uid,
+                            graph.source_revision(node.uid),
+                            "reorder",
+                            order=plan,
+                        ),
+                    )
+                )
+            else:
+                spec = typing.cast("ToolProvenanceSpec", session.spec)
+                candidate = spec._reorder_operation_blocks(
+                    plan, fixed_ref=graph.active_filter_ref(node.uid, spec)
+                )
+                self._validate_and_replace(
+                    node,
+                    session.scope,
+                    candidate,
+                    where="validating the reordered provenance",
+                )
         except _TrustedProvenanceReplayCancelled:
             dialog.set_busy(False)
             return
@@ -728,7 +431,7 @@ class _ProvenanceEditController:
 
     def can_paste_steps(
         self,
-        spec: ToolProvenanceSpec | None,
+        spec: SelectedSteps | None,
     ) -> tuple[bool, str]:
         if spec is None:
             return False, "The clipboard does not contain copied ImageTool steps."
@@ -738,40 +441,44 @@ class _ProvenanceEditController:
 
     def paste_steps(
         self,
-        spec: ToolProvenanceSpec,
+        spec: SelectedSteps,
         *,
-        source_manager_id: str | None = None,
+        source_graph_id: str | None = None,
     ) -> None:
         paste_enabled, paste_reason = self.can_paste_steps(spec)
         if not paste_enabled:
             self._show_unavailable(paste_reason)
             return
         targets = self._paste_target_nodes()
-        failures: list[tuple[_ImageToolWrapper | _ManagedWindowNode, Exception]] = []
-        pasted_count = 0
-        for node in targets:
-            try:
-                self._paste_steps_into_node(
-                    node,
-                    spec,
-                    source_manager_id=source_manager_id,
-                )
-            except _TrustedProvenanceReplayCancelled:
+        reviewed: set[bytes] = set()
+
+        def review(entries: tuple[CodeTrustEntry, ...]) -> None:
+            # The same selection can have several destinations. A matching
+            # document ID can resolve inputs but cannot grant code approval.
+            needed = tuple(e for e in entries if e.execution_identity() not in reviewed)
+            if not needed:
                 return
-            except Exception as exc:
-                failures.append((node, exc))
-            else:
-                pasted_count += 1
+            if not trust_ui.confirm_code_trust(
+                self._manager,
+                create_manifest("erlab.clipboard", 1, needed),
+                document_name="Selection",
+                object_name="manager_paste_code_review_dialog",
+                window_title="Review Pasted Code",
+            ):
+                raise _TrustedProvenanceReplayCancelled
+            reviewed.update(e.execution_identity() for e in needed)
 
-        if pasted_count > 0:
-            if failures:
-                self._show_partial_paste_failures(pasted_count, failures)
+        by_uid = {node.uid: node for node in targets}
+        try:
+            failures = self._manager._operations.paste(
+                tuple(by_uid), spec, source_graph_id=source_graph_id, review=review
+            )
+        except _TrustedProvenanceReplayCancelled:
             return
-
-        if failures:
+        except Exception as exc:
             self._show_failed(
                 "Could Not Paste Provenance Steps",
-                failures[0][1],
+                exc,
                 text="The copied provenance steps could not be applied.",
                 unchanged_reason=(
                     "The copied steps could not be replayed on the selected "
@@ -781,308 +488,12 @@ class _ProvenanceEditController:
                 ),
             )
 
-    @staticmethod
-    def _portable_script_input(item: ScriptInput) -> ScriptInput:
-        fallback = item.parsed_provenance_spec()
-        if fallback is None or fallback.kind not in {"file", "script"}:
-            raise ReplayGraphError(f"{item.label} has no portable recorded provenance")
-        fallback = fallback.with_replay_inputs(
-            tuple(
-                _ProvenanceEditController._portable_script_input(nested)
-                for nested in fallback.replay_inputs
-            )
-        )
-        return item.model_copy(
-            update={
-                "node_uid": None,
-                "node_snapshot_token": None,
-                "revision_id": None,
-                "resolved_revision_id": None,
-                "provenance_spec": fallback.model_dump(mode="json"),
-            }
-        )
-
-    def _rebind_pasted_workflow(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        *,
-        portable_inputs: bool,
-    ) -> ToolProvenanceSpec:
-        """Bind selected primary scopes to the destination's captured data."""
-        inputs: list[ScriptInput] = []
-        for item in spec.replay_inputs:
-            if item.name != spec.replay_primary_input:
-                inputs.append(
-                    self._portable_script_input(item) if portable_inputs else item
-                )
-                continue
-            nested = item.parsed_provenance_spec()
-            if nested is None:
-                inputs.append(
-                    self._manager._lineage_controller._script_input_for_node(
-                        node,
-                        name=item.name,
-                        detached_input_uid=node.uid,
-                        data_role="source",
-                        source_spec=item.parsed_source_spec(),
-                    )
-                )
-                continue
-            rebound = self._rebind_pasted_workflow(
-                node, nested, portable_inputs=portable_inputs
-            )
-            inputs.append(
-                item.model_copy(
-                    update={
-                        "node_uid": None,
-                        "node_snapshot_token": None,
-                        "revision_id": None,
-                        "resolved_revision_id": None,
-                        "provenance_spec": rebound.model_dump(mode="json"),
-                    }
-                )
-            )
-        operations = restamp_operation_groups(
-            tuple(step.operation for step in spec.steps)
-        )
-        return spec.with_replay_inputs(inputs).model_copy(
-            update={
-                "steps": tuple(
-                    step.model_copy(update={"operation": operation})
-                    for step, operation in zip(spec.steps, operations, strict=True)
-                ),
-            }
-        )
-
-    @staticmethod
-    def _live_workflow_steps(spec: ToolProvenanceSpec) -> tuple[ReplayStep, ...] | None:
-        if (
-            spec.replay_primary_input is None
-            or len(spec.replay_inputs) != 1
-            or spec.replay_inputs[0].name != spec.replay_primary_input
-            or spec.seed_code is not None
-            or any(
-                not step.operation.live_applicable
-                or step.input_bindings
-                or step.input_policy is not None
-                or step.legacy_context is not None
-                for step in spec.steps
-            )
-        ):
-            return None
-        nested = spec.replay_inputs[0].resolved_provenance_spec()
-        if nested is None:
-            return spec.steps
-        previous = _ProvenanceEditController._live_workflow_steps(nested)
-        return None if previous is None else (*previous, *spec.steps)
-
-    def _paste_steps_into_node(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        *,
-        source_manager_id: str | None = None,
-    ) -> None:
-        live_steps = self._live_workflow_steps(spec)
-        if live_steps is None and spec.replay_primary_input is not None:
-            local = self._rebind_pasted_workflow(
-                node,
-                spec,
-                portable_inputs=(
-                    source_manager_id != self._manager._manager_record.internal_id
-                ),
-            )
-            self._paste_detached_steps(
-                node,
-                local,
-                where="validating the pasted provenance workflow",
-            )
             return
-
-        # Live operations keep the destination's existing source binding.
-        replay_steps = spec.steps if live_steps is None else live_steps
-        operations = restamp_operation_groups(
-            tuple(step.operation for step in replay_steps)
-        )
-        if any(not operation.live_applicable for operation in operations) or any(
-            step.input_policy is not None or step.legacy_context is not None
-            for step in replay_steps
-        ):
-            self._paste_detached_steps(
-                node,
-                script(
-                    start_label="Start from current ImageTool data",
-                    active_name=spec.active_name or "derived",
-                    steps=tuple(
-                        step.model_copy(update={"operation": operation})
-                        for step, operation in zip(
-                            replay_steps, operations, strict=True
-                        )
-                    ),
-                ),
-                where="validating the pasted script provenance steps",
+        if failures:
+            self._show_partial_paste_failures(
+                len(by_uid) - len(failures),
+                [(by_uid[uid], error) for uid, error in failures.items()],
             )
-            return
-        self._paste_structured_steps(node, operations)
-
-    def _paste_structured_steps(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        operations: tuple[ToolProvenanceOperation, ...],
-    ) -> None:
-        if node.parent_uid is not None and node.displayed_source_spec is not None:
-            candidate = node.displayed_source_spec.append_replacement_operations(
-                *operations
-            )
-            self._validate_and_replace(
-                node,
-                "source",
-                candidate,
-                where="validating the pasted provenance steps",
-                retain_active_filter=False,
-            )
-            return
-
-        local = full_data(*operations)
-        self._paste_detached_steps(
-            node,
-            local,
-            where="validating the pasted provenance steps",
-        )
-
-    def _paste_detached_steps(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        local: ToolProvenanceSpec,
-        *,
-        where: str,
-    ) -> None:
-        with (
-            self._manager._extensions.execution.capture_replay_sources()
-        ) as publication:
-            current_data = node.current_public_data()
-            replay_source_data = node.resolved_replay_source_data()
-            script_context_names = ("data", "derived")
-            current_output_name = getattr(
-                node.displayed_provenance_spec,
-                "active_name",
-                None,
-            )
-            current_output_names = (
-                (current_output_name,) if isinstance(current_output_name, str) else ()
-            )
-            if local.kind == "script" and local.replay_primary_input is not None:
-                spec = local
-            elif local.kind == "script":
-                spec = compose_full_provenance(
-                    node.displayed_provenance_spec,
-                    local,
-                    script_context_names=script_context_names,
-                )
-            else:
-                spec = compose_full_provenance(
-                    node.displayed_provenance_spec,
-                    local,
-                )
-            if spec is None:
-                spec = local.to_replay_spec()
-            current_entries = self._provenance_code_entries(
-                node.displayed_provenance_spec,
-                node=node,
-                scope="display",
-            )
-            entries = self._provenance_code_entries(
-                spec,
-                node=node,
-                scope="display",
-                resolve_inputs=(
-                    local.kind == "script" and local.replay_primary_input is not None
-                ),
-            )
-            current_identities = {
-                entry.document_identity() for entry in current_entries
-            }
-            edited_entries = tuple(
-                entry
-                for entry in entries
-                if entry.document_identity() not in current_identities
-            )
-            with self._manager._workspace_controller.local_code_edit(
-                entries,
-                edited_entries=edited_entries,
-                focus_on_block=True,
-            ) as authorization:
-                if entries and authorization is None:
-                    raise _TrustedProvenanceReplayCancelled
-                rebuilt = None
-                try:
-                    if (
-                        local.kind == "script"
-                        and local.replay_primary_input is not None
-                    ):
-                        lineage = self._manager._lineage_controller
-                        rebuilt = lineage._rebuild_script_provenance(
-                            local,
-                            target_node_uid=node.uid,
-                            authorization=authorization,
-                        )
-                        data = rebuilt.data
-                        spec = rebuilt.provenance_spec
-                    elif local.kind == "script":
-                        input_names = tuple(
-                            dict.fromkeys(
-                                (
-                                    *script_context_names,
-                                    *current_output_names,
-                                    *script_replay_source_input_names(local),
-                                )
-                            )
-                        )
-                        data = replay_script_provenance(
-                            local,
-                            dict.fromkeys(input_names, current_data),
-                            extension_executor=(
-                                self._manager._extensions.execution.run_operation
-                            ),
-                            extension_loader_executor=(
-                                self._manager._extensions.replay_loader
-                            ),
-                            authorize=self._capability_authorizer(authorization),
-                        )
-                    else:
-                        data = self._manager._lineage_controller._apply_provenance(
-                            local,
-                            current_data,
-                            reason="paste these provenance steps",
-                            authorization=authorization,
-                        )
-                    erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(data)
-                except _TrustedProvenanceReplayCancelled:
-                    raise
-                except Exception as exc:
-                    raise _ProvenanceReplayFailure(
-                        f"{where}: replaying the requested provenance",
-                        exc,
-                    ) from exc
-
-                publication.require_current_for_publication()
-                node.replace_with_detached_data(
-                    data,
-                    spec,
-                    preserve_filter=False,
-                    replay_source_data=replay_source_data,
-                    on_commit=(
-                        None
-                        if rebuilt is None
-                        else functools.partial(
-                            rebuilt.commit_revisions,
-                            self._manager._provenance_revisions,
-                        )
-                    ),
-                )
-                publication.publish()
-        self._manager._update_info(uid=node.uid)
 
     def can_delete_row(
         self,
@@ -1106,6 +517,8 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if self._source_child_parent_row(node, row):
             return False, "Delete the parent ImageTool row directly."
+        if row.application_id is not None:
+            return True, ""
         spec = self._display_spec_for_row(node, row, passive=passive)
         if spec is None:
             return False, "This row does not have replayable provenance."
@@ -1129,13 +542,31 @@ class _ProvenanceEditController:
                 )
             except (IndexError, ValueError):
                 return False, "This script row is not a replayable step."
-            if self._script_replay_unavailable_reason(node, candidate) is not None:
+            if self._program_problem(node, candidate) is not None:
                 return False, "Deleting this script step would make replay invalid."
-        if spec.kind in {"full_data", "public_data", "selection"}:
-            if row.scope == "source" and node.parent_uid is not None:
-                return True, ""
-            return False, "This live row needs a parent source to replay."
+        if spec.kind not in {"script", "file"}:
+            reason = self._program_problem(node, spec, row.scope)
+            return reason is None, reason or ""
         return True, ""
+
+    @staticmethod
+    def uses_code_editor(row: _ProvenanceDisplayRow) -> bool:
+        operation = row.operation
+        if isinstance(operation, ScriptCodeOperation):
+            return True
+        return (
+            operation is not None
+            and operation.group is None
+            and not isinstance(
+                operation,
+                ShiftFromInputOperation
+                | InterpolationOperation
+                | InterpolationFromInputOperation
+                | ConcatOperation
+                | ExtensionRoutineOperation,
+            )
+            and _dialog_class_for_operation(operation) is None
+        )
 
     def can_edit_row(
         self,
@@ -1157,6 +588,15 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if self._source_child_parent_row(node, row):
             return False, "Edit the parent ImageTool row directly."
+
+        if row.edit_owner_uid is not None:
+            owner = self._manager._tool_graph.nodes.get(row.edit_owner_uid)
+            if owner is None:
+                return False, "The input ImageTool that owns this operation is closed."
+            return (
+                False,
+                f"Edit this operation in its input ImageTool, {owner.display_text}.",
+            )
 
         spec = self._display_spec_for_row(node, row, passive=passive)
         if spec is None:
@@ -1202,28 +642,14 @@ class _ProvenanceEditController:
         operation = spec._operation_for_ref(row.edit_ref)
         if operation is None:
             return False, "This operation is not available."
-        bound_shift = isinstance(operation, ShiftFromInputOperation)
-        if bound_shift:
-            if spec.kind != "script" or row.edit_ref.operation_index is None:
-                return False, "This bound shift step is not editable."
-            if "shift" not in spec.steps[row.edit_ref.operation_index].input_bindings:
-                return False, "This bound shift step has no shift input."
-        bound_interpolation = isinstance(operation, InterpolationFromInputOperation)
-        if bound_interpolation:
-            if spec.kind != "script" or row.edit_ref.operation_index is None:
-                return False, "This bound interpolation step is not editable."
-            if "target" not in spec.steps[row.edit_ref.operation_index].input_bindings:
-                return False, "This interpolation step has no target input."
-        script_operation = (
-            operation
-            if isinstance(
-                operation,
-                ScriptCodeOperation,
-            )
-            else None
-        )
-        if script_operation is not None:
-            if script_operation.code is None or not script_operation.copyable:
+        if row.application_id is None:
+            try:
+                for slot in operation.input_slots():
+                    spec.step_input(row.edit_ref, slot)
+            except (ValueError, RuntimeError) as exc:
+                return False, str(exc)
+        if isinstance(operation, ScriptCodeOperation):
+            if operation.code is None or not operation.copyable:
                 return False, "This script step does not contain editable code."
             if spec.kind == "script":
                 if (
@@ -1235,51 +661,58 @@ class _ProvenanceEditController:
                         "No editor is available for this complete operation group.",
                     )
                 return True, ""
-        active_filter_ref = self._active_filter_ref(node, spec)
-        if spec.kind == "script" and (
-            row.script_input_path or active_filter_ref != row.edit_ref
-        ):
-            input_spec = spec._prefix_before_ref(row.edit_ref)
-            if self._script_replay_unavailable_reason(node, input_spec) is not None:
-                return False, "This script step cannot be replayed."
+        active_filter_ref = self._manager._operations.graph.active_filter_ref(
+            node.uid, spec
+        )
         if (
-            spec.kind in {"full_data", "public_data", "selection"}
-            and row.scope != "source"
-            and active_filter_ref != row.edit_ref
-            and not node.has_replay_source
+            row.application_id is None
+            and spec.kind != "file"
+            and (row.script_input_path or active_filter_ref != row.edit_ref)
         ):
-            return False, "This live row needs a parent source to replay."
-        if script_operation is not None:
-            if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
-                return (
-                    False,
-                    "No editor is available for this complete operation group.",
-                )
+            # The editor needs the input to this step. The selected routine
+            # has its own descriptor check below.
+            input_spec = spec._prefix_before_ref(row.edit_ref)
+            if reason := self._program_problem(node, input_spec, row.scope):
+                return False, reason
+        if isinstance(
+            operation, (ShiftFromInputOperation, InterpolationFromInputOperation)
+        ):
             return True, ""
-        if isinstance(operation, ExtensionRoutineOperation):
+        if isinstance(
+            operation, (ScriptCodeOperation, ExtensionRoutineOperation, ConcatOperation)
+        ):
             if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
                 return (
                     False,
                     "No editor is available for this complete operation group.",
                 )
-            descriptor, reason = self._extension_routine_edit_descriptor(operation)
-            return descriptor is not None, reason
-        if bound_shift or bound_interpolation:
-            return True, ""
-        if isinstance(operation, ConcatOperation):
-            if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
-                return (
-                    False,
-                    "No editor is available for this complete operation group.",
-                )
+            if isinstance(operation, ExtensionRoutineOperation):
+                descriptor, reason = self._extension_routine_edit_descriptor(operation)
+                return descriptor is not None, reason
             return True, ""
         dialog_match = _dialog_match_for_operation_ref(spec, row.edit_ref)
         if dialog_match is None:
+            if operation.group is None and not row.is_display_filter:
+                return True, ""
             reason = _uneditable_operation_reason(operation)
             return False, reason or "No editing dialog is available for this step."
         if self._operation_action_block(spec, row.edit_ref, action="edit") is None:
             return False, "No editor is available for this complete operation group."
         return True, ""
+
+    def _graph_revert_id(
+        self,
+        node: _ImageToolWrapper | _ManagedWindowNode,
+        row: _ProvenanceDisplayRow,
+    ) -> str | None:
+        """Route an earlier program through the same history change as Delete."""
+        if row.application_id is not None:
+            return row.application_id
+        if row.revision_id is not None and row.on_primary_chain:
+            start = self._manager._operations.graph.primary_history_input(node.uid)
+            if start is not None and start.revision_id == row.revision_id:
+                return start.revision_id
+        return None
 
     def can_revert_row(
         self,
@@ -1301,6 +734,21 @@ class _ProvenanceEditController:
         node = typing.cast("_ImageToolWrapper | _ManagedWindowNode", node)
         if not row.on_primary_chain:
             return False, "Open or edit this input to change its history."
+        if (revision := self._graph_revert_id(node, row)) is not None:
+            # Checking a graph action must not bind its inputs to a legacy owner.
+            graph = self._manager._operations.graph
+            if revision in (
+                graph.current_revision(node.uid),
+                graph.filtered_checkpoint_id(node.uid),
+            ):
+                return False, "Already at this provenance step."
+            group = graph.operation_group(node.uid, revision)
+            if group and group[-1] != revision:
+                return (
+                    False,
+                    "Revert is available from the final row in this operation group.",
+                )
+            return True, ""
         recorded = self._recorded_revision_for_row(node, row)
         if recorded is not None:
             current = self._root_display_spec_for_row(node, row, passive=True)
@@ -1345,12 +793,11 @@ class _ProvenanceEditController:
             return False, "Already at this provenance step."
         candidate = self._revert_candidate(node, row, candidate).spec
         if candidate.kind == "script":
-            reason = self._script_replay_unavailable_reason(node, candidate)
+            reason = self._program_problem(node, candidate)
             return reason is None, reason or ""
-        if spec.kind in {"full_data", "public_data", "selection"}:
-            if row.scope == "source" and node.parent_uid is not None:
-                return True, ""
-            return False, "This live row needs a parent source to replay."
+        if spec.kind not in {"script", "file"}:
+            reason = self._program_problem(node, spec, row.scope)
+            return reason is None, reason or ""
         return True, ""
 
     def _row_targets(
@@ -1402,7 +849,7 @@ class _ProvenanceEditController:
         if ref.operation_index is None:
             return None
         if block_ref is None:
-            block_ref = spec._operation_block_ref(ref)
+            block_ref = operation_block_ref(spec.operations, ref)
         if block_ref is None:
             return None
         return (
@@ -1422,18 +869,13 @@ class _ProvenanceEditController:
     ) -> tuple[_ProvenanceOperationBlockRef, object | None] | None:
         if ref.kind != "operation" or ref.operation_index is None:
             return None
-        block_ref = spec._operation_block_ref(ref)
+        block_ref = operation_block_ref(spec.operations, ref)
         if block_ref is None:
             return None
         dialog_cls: object | None = None
         if action == "edit":
             dialog_match = _dialog_match_for_operation_ref(spec, ref)
             if dialog_match is not None:
-                if (dialog_match.start, dialog_match.stop) != (
-                    block_ref.start,
-                    block_ref.stop,
-                ):
-                    return None
                 dialog_cls = dialog_match.dialog_cls
             elif block_ref.stop - block_ref.start > 1:
                 return None
@@ -1564,7 +1006,10 @@ class _ProvenanceEditController:
             if ref.kind == "file_load":
                 self._edit_file_load_row(node, row)
             else:
-                self._edit_operation_row(node, row)
+                # A lazy result can fail during installation, after the step has
+                # returned. The edit is known even if the deferred task is not.
+                with operation_context(f"The edit to {row.entry.label}"):
+                    self._edit_operation_row(node, row)
         except _TrustedProvenanceReplayCancelled:
             return
         except Exception as exc:
@@ -1599,6 +1044,14 @@ class _ProvenanceEditController:
             self._metadata_node(),
         )
         row = typing.cast("_ProvenanceDisplayRow", row)
+        if (revision := self._graph_revert_id(node, row)) is not None:
+            try:
+                self._manager._operations.graph.change_history(
+                    (HistoryChange(node.uid, revision, "revert"),)
+                )
+            except Exception as exc:
+                self._show_failed("Could Not Revert Provenance Step", exc)
+            return
         recorded = self._recorded_revision_for_row(node, row)
         if recorded is not None:
             try:
@@ -1668,6 +1121,14 @@ class _ProvenanceEditController:
             "_ProvenanceStepRef",
             row.replay_ref,
         )
+        if row.application_id is not None:
+            try:
+                self._manager._operations.graph.change_history(
+                    (HistoryChange(node.uid, row.application_id, "delete"),)
+                )
+            except Exception as exc:
+                self._show_failed("Could Not Delete Provenance Step", exc)
+            return
         spec = self._display_spec_for_row(node, row)
         if spec is None:
             self._show_failed(
@@ -1752,23 +1213,14 @@ class _ProvenanceEditController:
                 raise RuntimeError(
                     f"No provenance spec is available for {node.display_text}."
                 )
-            parent_snapshot_token = None
-            if row.scope == "source":
-                if node.parent_uid is None:
-                    raise RuntimeError(
-                        f"{node.display_text} does not have a parent ImageTool."
-                    )
-                parent_snapshot_token = self._manager._parent_node(node).snapshot_token
             sessions.append(
                 _ProvenanceRowSession(
                     node=node,
                     row=row,
                     root_spec=root_spec,
                     provenance_revision=node.provenance_revision,
-                    node_snapshot_token=node.snapshot_token,
-                    parent_snapshot_token=parent_snapshot_token,
-                    dependency_snapshot_tokens=self._dependency_snapshot_tokens(
-                        root_spec
+                    versions=self._manager._operations.graph.edit_versions(
+                        node.uid, root_spec, row.scope
                     ),
                 )
             )
@@ -1814,17 +1266,11 @@ class _ProvenanceEditController:
             )
             if root_spec != session.root_spec:
                 return "Provenance changed while the dialog was open."
-            if node.snapshot_token != session.node_snapshot_token:
-                return "ImageTool data changed while the dialog was open."
-            if session.row.scope == "source":
-                if node.parent_uid is None:
-                    return "A parent ImageTool is no longer available."
-                parent = self._manager._parent_node(node)
-                if parent.snapshot_token != session.parent_snapshot_token:
-                    return "Parent ImageTool data changed while the dialog was open."
             if (
-                self._dependency_snapshot_tokens(root_spec)
-                != session.dependency_snapshot_tokens
+                self._manager._operations.graph.edit_versions(
+                    node.uid, root_spec, session.row.scope
+                )
+                != session.versions
             ):
                 return "A provenance input changed while the dialog was open."
             display_spec = self._session_display_spec(session)
@@ -1843,9 +1289,7 @@ class _ProvenanceEditController:
         self,
         session: _ProvenanceRowSession,
     ) -> ToolProvenanceSpec | None:
-        if not session.row.script_input_path:
-            return session.root_spec
-        return self._script_input_path_spec(
+        return self._manager._provenance_revisions.history_at(
             session.root_spec,
             session.row.script_input_path,
         )
@@ -1855,9 +1299,7 @@ class _ProvenanceEditController:
         session: _ProvenanceRowSession,
         candidate: ToolProvenanceSpec,
     ) -> ToolProvenanceSpec:
-        if not session.row.script_input_path:
-            return candidate
-        return self._replace_script_input_path_spec(
+        return self._manager._provenance_revisions.replace_history(
             session.root_spec,
             session.row.script_input_path,
             candidate,
@@ -1914,7 +1356,7 @@ class _ProvenanceEditController:
                     self._operation_action_block(spec, ref, action=action),
                 )
                 target_replacements = restamp_operation_groups(replacements)
-                candidate = spec._replace_operation_range_ref(
+                candidate = spec._for_operation_edit(ref)._replace_operation_range_ref(
                     ref,
                     block_ref.start,
                     block_ref.stop,
@@ -1922,7 +1364,10 @@ class _ProvenanceEditController:
                 )
                 if (
                     not session.row.script_input_path
-                    and self._active_filter_ref(node, spec) == ref
+                    and self._manager._operations.graph.active_filter_ref(
+                        node.uid, spec
+                    )
+                    == ref
                 ):
                     active_filter_ref = ref
             candidates.append(
@@ -1967,8 +1412,30 @@ class _ProvenanceEditController:
             if stale_reason:
                 self._show_unavailable(stale_reason)
                 return
+            native_changes = []
+            legacy = []
+            for session in sessions:
+                revision = (
+                    self._graph_revert_id(session.node, session.row)
+                    if action == "revert"
+                    else session.row.application_id
+                )
+                if revision is None:
+                    legacy.append(session)
+                elif action == "edit":
+                    native_changes.append(
+                        self._manager._operations.graph.operation_change(
+                            session.node.uid,
+                            revision,
+                            restamp_operation_groups(replacements),
+                        )
+                    )
+                else:
+                    native_changes.append(
+                        HistoryChange(session.node.uid, revision, action)
+                    )
             candidates = self._row_candidates(
-                sessions,
+                legacy,
                 action=action,
                 replacements=replacements,
             )
@@ -1980,6 +1447,7 @@ class _ProvenanceEditController:
                     else f"validating the provenance {action} target"
                 ),
                 sessions=sessions,
+                native_changes=native_changes,
             )
         except _TrustedProvenanceReplayCancelled:
             return
@@ -1992,7 +1460,13 @@ class _ProvenanceEditController:
         *,
         where: str,
         sessions: Sequence[_ProvenanceRowSession] = (),
+        native_changes: Sequence[HistoryChange] = (),
     ) -> None:
+        graph = self._manager._operations.graph
+        require_current = graph.review_targets(
+            [item.node.uid for item in candidates]
+            + [item.entry_id for item in native_changes]
+        )
         with (
             self._manager._extensions.execution.capture_replay_sources()
         ) as publication:
@@ -2003,7 +1477,6 @@ class _ProvenanceEditController:
                         node=candidate.node,
                         scope=candidate.scope,
                         resolve_inputs=True,
-                        prefer_recorded_revisions=True,
                     ),
                     (),
                 )
@@ -2023,35 +1496,22 @@ class _ProvenanceEditController:
                 tuple(entry for _group, edited in entry_groups for entry in edited)
                 + restored_entries
             )
-            with self._manager._workspace_controller.local_code_edit(
-                entries,
-                edited_entries=edited_entries,
-                focus_on_block=True,
-            ) as authorization:
+            with contextlib.ExitStack() as approval:
+                authorization = approval.enter_context(
+                    self._manager._workspace_controller.local_code_edit(
+                        entries, edited_entries=edited_entries, focus_on_block=True
+                    )
+                )
                 if entries and authorization is None:
                     raise _TrustedProvenanceReplayCancelled
+                require_current()
                 edits = []
                 for candidate in candidates:
                     record = candidate.recorded_revision
                     if record is not None:
-                        if not candidate.node.materialize_pending_workspace_payload():
-                            raise RuntimeError(
-                                "Could not read this ImageTool from the workspace."
-                            )
-                        data = self._manager._provenance_revisions.resolve_data(
-                            record.revision_id
-                        )
-                        erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
-                            data
-                        )
                         edits.append(
-                            _ValidatedProvenanceEdit(
-                                node=candidate.node,
-                                scope=candidate.scope,
-                                data=data,
-                                spec=candidate.spec,
-                                filter_operation=None,
-                                recorded_revision=record,
+                            self._manager._operations.graph.prepare_restore(
+                                candidate.node.uid, record
                             )
                         )
                         continue
@@ -2073,13 +1533,37 @@ class _ProvenanceEditController:
                 if sessions and (stale_reason := self._row_sessions_current(sessions)):
                     self._show_unavailable(stale_reason)
                     raise _TrustedProvenanceReplayCancelled
-                publication.require_current_for_publication()
-                with self._manager._workspace_ui_refresh_context():
-                    for edit in edits:
-                        self._apply_validated_edit(edit)
-                    publication.publish()
+                require_current()
+                self._publish_history(native_changes, edits, publication, approval)
         if sessions:
             self._manager._sigDataReplaced.emit()
+
+    def _publish_history(
+        self,
+        changes: Sequence[HistoryChange],
+        edits: Sequence[PreparedEdit],
+        publication: _ReplaySourceCapture,
+        approval: contextlib.ExitStack,
+    ) -> None:
+        publication.require_current_for_publication()
+        workspace = self._manager._workspace_controller
+        with (
+            workspace.defer_saves(),
+            self._manager._workspace_ui_refresh_context(),
+            contextlib.ExitStack() as rollback,
+        ):
+
+            def review() -> None:
+                publication.require_current_for_publication()
+                rollback.callback(
+                    workspace._set_workspace_code_trust,
+                    self._manager._workspace_state.code_trust,
+                )
+                approval.close()
+
+            self._manager._operations.edit_steps(changes, programs=edits, review=review)
+            rollback.pop_all()
+            publication.publish()
 
     def _approved_recorded_revision_entries(
         self, candidates: Sequence[_ProvenanceCandidate]
@@ -2092,9 +1576,10 @@ class _ProvenanceEditController:
                 continue
             previous = self._manager._workspace_state.code_trust
             approved = set()
+            owner = self._manager._provenance_revisions.program_owner(bound.revision_id)
             for entry in provenance_code_trust_entries(
                 bound.revision.provenance_spec,
-                location_prefix=f"revisions/{bound.revision_id}/provenance",
+                location_prefix=f"revisions/{owner}/provenance",
             ):
                 _trust, capability = issue_complete_execution_capability(
                     previous, (entry,)
@@ -2116,7 +1601,6 @@ class _ProvenanceEditController:
                     node=candidate.node,
                     scope=candidate.scope,
                     resolve_inputs=True,
-                    prefer_recorded_revisions=True,
                 )
                 current = (
                     candidate.node.displayed_source_spec
@@ -2202,8 +1686,8 @@ class _ProvenanceEditController:
     ) -> bool:
         return (
             node is not None
-            and node.parent_uid is not None
             and node.source_spec is not None
+            and node.image_source_uid is not None
             and row.scope == "display"
         )
 
@@ -2216,9 +1700,7 @@ class _ProvenanceEditController:
     ) -> ToolProvenanceSpec | None:
         if row.scope == "source":
             return node.displayed_source_spec
-        if passive:
-            return node.passive_displayed_provenance_spec
-        return node.displayed_provenance_spec
+        return self._manager._operations.history_spec(node, passive=passive)
 
     def _display_spec_for_row(
         self,
@@ -2227,25 +1709,16 @@ class _ProvenanceEditController:
         *,
         passive: bool = False,
     ) -> ToolProvenanceSpec | None:
+        operations = self._manager._operations
+        if (
+            row.block_revision is not None
+            and operations.current_history(node) is not None
+        ):
+            return operations.revisions.recorded_spec(row.block_revision)
         spec = self._root_display_spec_for_row(node, row, passive=passive)
-        if spec is None or not row.script_input_path:
-            return spec
-        return self._script_input_path_spec(spec, row.script_input_path)
-
-    @staticmethod
-    def _script_input_path_spec(
-        spec: ToolProvenanceSpec,
-        path: tuple[int, ...],
-    ) -> ToolProvenanceSpec | None:
-        current = spec
-        for index in path:
-            if index < 0 or index >= len(current.replay_inputs):
-                return None
-            nested = current.replay_inputs[index].resolved_provenance_spec()
-            if nested is None:
-                return None
-            current = nested
-        return current
+        return self._manager._provenance_revisions.history_at(
+            spec, row.script_input_path
+        )
 
     def _root_candidate_for_row(
         self,
@@ -2258,45 +1731,11 @@ class _ProvenanceEditController:
         root = self._root_display_spec_for_row(node, row)
         if root is None:
             raise RuntimeError("No root provenance spec is available")
-        return self._replace_script_input_path_spec(
+        return self._manager._provenance_revisions.replace_history(
             root,
             row.script_input_path,
             candidate,
         )
-
-    def _replace_script_input_path_spec(
-        self,
-        spec: ToolProvenanceSpec,
-        path: tuple[int, ...],
-        replacement: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        if not path:
-            return replacement
-        index = path[0]
-        if index < 0 or index >= len(spec.replay_inputs):
-            raise IndexError("Script input provenance path is not available")
-        script_input = spec.replay_inputs[index]
-        nested = script_input.resolved_provenance_spec()
-        if nested is None:
-            raise RuntimeError("Script input does not have replayable provenance")
-        replaced = self._replace_script_input_path_spec(
-            nested,
-            path[1:],
-            replacement,
-        )
-        script_inputs = list(spec.replay_inputs)
-        script_inputs[index] = script_input.model_copy(
-            update={
-                "node_uid": None,
-                "node_snapshot_token": None,
-                "revision_id": None,
-                "resolved_revision_id": None,
-                "source_spec": None,
-                "fallback_role": "raw",
-                "provenance_spec": replaced.model_dump(mode="json"),
-            }
-        )
-        return spec.with_replay_inputs(script_inputs)
 
     def _replace_file_load_target_spec(
         self,
@@ -2304,14 +1743,29 @@ class _ProvenanceEditController:
         target: _FileLoadBatchPeer,
         replacement: ToolProvenanceSpec,
     ) -> ToolProvenanceSpec:
-        if target.spec.kind == "script" and replacement.kind != "script":
-            replacement = _replace_file_load_fields(target.spec, replacement)
-        if not target.script_input_path:
-            return replacement
-        return self._replace_script_input_path_spec(
-            root,
-            target.script_input_path,
-            replacement,
+        return self._manager._provenance_revisions.replace_history(
+            root, target.script_input_path, target.spec._with_file_load(replacement)
+        )
+
+    @staticmethod
+    def _recorded_file_load_target(
+        node: _ImageToolWrapper | _ManagedWindowNode, revision: DataRevision
+    ) -> _FileLoadBatchPeer:
+        file = revision.producer
+        if not isinstance(file, FileLoad):
+            raise TypeError("The recorded revision is not a file load")
+        path = pathlib.Path(file.source.path)
+        spec = _describe_file_load(file)
+        load_source = spec.file_load_source
+        if load_source is None:
+            raise RuntimeError("The recorded file load is not available")
+        return _FileLoadBatchPeer(
+            node=node,
+            scope="display",
+            spec=spec,
+            original_path=path,
+            loader_summary=_loader_summary(load_source),
+            revision_id=revision.revision_id,
         )
 
     def _file_load_targets(
@@ -2320,6 +1774,12 @@ class _ProvenanceEditController:
         scope: typing.Literal["display", "source"],
         spec: ToolProvenanceSpec | None,
     ) -> tuple[_FileLoadBatchPeer, ...]:
+        graph = self._manager._operations.graph
+        if graph.has_recipe(node.uid):
+            return tuple(
+                self._recorded_file_load_target(node, revision)
+                for revision in graph.owned_file_loads(node.uid)
+            )
         targets: list[_FileLoadBatchPeer] = []
         self._append_file_load_targets(
             targets,
@@ -2361,7 +1821,7 @@ class _ProvenanceEditController:
         if spec.kind != "script":
             return
         for index, script_input in enumerate(spec.replay_inputs):
-            nested = script_input.resolved_provenance_spec()
+            nested = self._manager._provenance_revisions.input_history(script_input)
             self._append_file_load_targets(
                 targets,
                 node,
@@ -2379,9 +1839,13 @@ class _ProvenanceEditController:
         path: pathlib.Path,
     ) -> _FileLoadBatchPeer | None:
         target_path = _normalized_path(path)
-        for target in self._file_load_targets(node, scope, spec):
-            if _normalized_path(target.original_path) == target_path:
-                return target
+        matches = [
+            target
+            for target in self._file_load_targets(node, scope, spec)
+            if _normalized_path(target.original_path) == target_path
+        ]
+        if matches and (matches[0].revision_id is None or len(matches) == 1):
+            return matches[0]
         return None
 
     def _missing_file_load_repair_peers(
@@ -2417,6 +1881,35 @@ class _ProvenanceEditController:
             raise RuntimeError("Matching file load has no root provenance")
         return root
 
+    def _native_file_load_source_edit_target(
+        self,
+        node: _ImageToolWrapper | _ManagedWindowNode,
+        path: pathlib.Path,
+    ) -> tuple[_FileLoadBatchPeer | None, str]:
+        graph = self._manager._operations.graph
+        target_path = _normalized_path(path)
+        matched = None
+        for uid, revision in graph.recorded_file_owners(node.uid):
+            file = revision.producer
+            if (
+                not isinstance(file, FileLoad)
+                or _normalized_path(pathlib.Path(file.source.path)) != target_path
+            ):
+                continue
+            if matched is not None:
+                return None, "Select an individual file load in History."
+            matched = uid, revision
+        if matched is None:
+            return None, "This source was not recorded as an editable file-load step."
+        uid, revision = matched
+        owner = self._manager._tool_graph.nodes.get(uid)
+        if owner is None or not self._node_editable(owner):
+            return None, "The ImageTool that loaded this file is unavailable."
+        return (
+            self._recorded_file_load_target(owner, revision),
+            "Select the current source file and update the recorded file-load step.",
+        )
+
     def _file_load_source_edit_target(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
@@ -2427,7 +1920,14 @@ class _ProvenanceEditController:
         _FileLoadBatchPeer | None,
         str,
     ]:
-        source_bound = node.parent_uid is not None and node.source_spec is not None
+        if self._manager._operations.graph.has_recipe(node.uid):
+            target, reason = self._native_file_load_source_edit_target(node, path)
+            if target is not None:
+                return target.node, target.scope, target, reason
+            return None, None, None, reason
+        source_bound = (
+            node.source_spec is not None and node.image_source_uid is not None
+        )
         candidates: tuple[
             tuple[
                 typing.Literal["display", "source"],
@@ -2451,13 +1951,13 @@ class _ProvenanceEditController:
                 return None, None, None, "This file load step cannot be replayed."
             return (
                 node,
-                scope,
+                target.scope,
                 target,
                 "Select the current source file and update the recorded "
                 "file-load step.",
             )
         if source_bound:
-            parent = self._manager._parent_node(node)
+            parent = node.image_source()
             parent_node, parent_scope, parent_spec, parent_reason = (
                 self._file_load_source_edit_target(parent, path)
             )
@@ -2511,6 +2011,7 @@ class _ProvenanceEditController:
                 target.spec,
                 where="validating the edited file-load provenance",
                 row=row,
+                file_revision=target.revision_id,
                 batch_peers=self._file_load_batch_peers(
                     edit_node, target.spec, row=row
                 ),
@@ -2537,7 +2038,15 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         row: _ProvenanceDisplayRow,
     ) -> None:
-        spec = self._display_spec_for_row(node, row)
+        file_revision = row.application_id
+        if file_revision is None:
+            spec = self._display_spec_for_row(node, row)
+        else:
+            graph = self._manager._operations.graph
+            file = graph.revision(file_revision).producer
+            if not isinstance(file, FileLoad):
+                raise RuntimeError("Selected row is not a recorded file load step")
+            spec = _describe_file_load(file)
         if (
             spec is None
             or spec.kind not in {"file", "script"}
@@ -2550,11 +2059,25 @@ class _ProvenanceEditController:
             spec,
             where="validating the edited file-load provenance",
             row=row,
+            file_revision=file_revision,
             batch_peers=(
                 self._file_load_batch_peers(node, spec, row=row)
-                if row.script_input_path
+                if file_revision is None and row.script_input_path
                 else self._file_load_batch_peers(node, spec)
             ),
+        )
+
+    def _file_load_change(
+        self,
+        node: _ImageToolWrapper | _ManagedWindowNode,
+        revision_id: str,
+        candidate: ToolProvenanceSpec,
+    ) -> HistoryChange | None:
+        source = candidate.file_load_source
+        if source is None or source.replay_call is None:
+            raise RuntimeError("Selected loader cannot be replayed")
+        return self._manager._operations.graph.file_load_change(
+            node.uid, revision_id, source.path, source.replay_call
         )
 
     def _edit_file_load_spec(
@@ -2565,6 +2088,7 @@ class _ProvenanceEditController:
         *,
         where: str,
         row: _ProvenanceDisplayRow | None = None,
+        file_revision: str | None = None,
         batch_peers: Sequence[_FileLoadBatchPeer] = (),
         batch_apply_default: bool = False,
         checked_batch_peer_ids: frozenset[str] | None = None,
@@ -2572,37 +2096,66 @@ class _ProvenanceEditController:
     ) -> None:
         if spec.kind not in {"file", "script"} or spec.file_load_source is None:
             raise RuntimeError("Selected provenance does not have a file load step")
-        dialog = _FileLoadEditDialog(
-            spec.file_load_source,
-            self._manager,
-            batch_peers=batch_peers,
-            batch_apply_default=batch_apply_default,
-            checked_batch_peer_ids=checked_batch_peer_ids,
-            file_loaders=self._manager._available_file_loaders,
-        )
+        graph = self._manager._operations.graph
+        native_displays = {
+            peer.node.uid: graph.current_revision(peer.node.uid)
+            for peer in batch_peers
+            if peer.revision_id is not None
+        }
+        if file_revision is not None:
+            native_displays[node.uid] = graph.current_revision(node.uid)
+        try:
+            dialog = _FileLoadEditDialog(
+                spec.file_load_source,
+                self._manager,
+                graph_load=file_revision is not None,
+                batch_peers=batch_peers,
+                batch_apply_default=batch_apply_default,
+                checked_batch_peer_ids=checked_batch_peer_ids,
+                # Graph edits never use extension loaders. Do not read extension
+                # scripts while the user types a replacement path.
+                file_loaders=(
+                    None
+                    if file_revision is not None
+                    else self._manager._available_file_loaders
+                ),
+            )
+        except _FileLoaderUnavailableError as exc:
+            self._show_unavailable(str(exc))
+            return
         if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
             return
         while True:
             with (
                 self._manager._extensions.execution.capture_replay_sources()
             ) as publication:
-                candidate = dialog.provenance_spec(
-                    active_name=_file_load_edit_active_name(spec),
-                    replay_steps=() if spec.kind == "script" else spec.steps,
+                candidate = spec._with_file_load(
+                    dialog.provenance_spec(
+                        active_name=spec._file_load_name,
+                        replay_steps=spec._file_load_steps,
+                    )
                 )
-                if spec.kind == "script":
-                    candidate = _replace_file_load_fields(spec, candidate)
-                if row is None:
+                native_changes: list[HistoryChange] = []
+                if file_revision is not None:
+                    if (
+                        change := self._file_load_change(node, file_revision, candidate)
+                    ) is not None:
+                        native_changes.append(change)
+                    edit_candidate = None
+                elif row is None:
                     edit_candidate = candidate
                 elif root_spec is None:
                     edit_candidate = self._root_candidate_for_row(node, row, candidate)
                 else:
-                    edit_candidate = self._replace_script_input_path_spec(
-                        root_spec,
-                        row.script_input_path,
-                        candidate,
+                    edit_candidate = (
+                        self._manager._provenance_revisions.replace_history(
+                            root_spec,
+                            row.script_input_path,
+                            candidate,
+                        )
                     )
 
+                focused_change_count = len(native_changes)
                 peer_edits = [
                     (peer, dialog.peer_provenance_spec(peer))
                     for peer in dialog.selected_batch_peers()
@@ -2614,7 +2167,18 @@ class _ProvenanceEditController:
                     ]
                 ] = []
                 for peer, peer_candidate in peer_edits:
-                    if peer.node.uid == node.uid and peer.scope == scope:
+                    if peer.revision_id is not None:
+                        if (
+                            change := self._file_load_change(
+                                peer.node, peer.revision_id, peer_candidate
+                            )
+                        ) is not None:
+                            native_changes.append(change)
+                    elif (
+                        edit_candidate is not None
+                        and peer.node.uid == node.uid
+                        and peer.scope == scope
+                    ):
                         edit_candidate = self._replace_file_load_target_spec(
                             edit_candidate,
                             peer,
@@ -2624,9 +2188,15 @@ class _ProvenanceEditController:
                         deferred_peer_edits.append((peer, peer_candidate))
 
                 try:
-                    validated_edits = [
-                        self._validated_edit(node, scope, edit_candidate, where=where),
-                    ]
+                    validated_edits = (
+                        []
+                        if edit_candidate is None
+                        else [
+                            self._validated_edit(
+                                node, scope, edit_candidate, where=where
+                            )
+                        ]
+                    )
                 except Exception as exc:
                     spreadsheet_error = _spreadsheet_metadata_error_from_exception(exc)
                     if spreadsheet_error is None:
@@ -2647,6 +2217,7 @@ class _ProvenanceEditController:
                         continue
                     return
 
+                focused_edit_count = len(validated_edits)
                 failures: list[tuple[_FileLoadBatchPeer, Exception]] = []
                 for peer, peer_candidate in deferred_peer_edits:
                     try:
@@ -2654,12 +2225,13 @@ class _ProvenanceEditController:
                             "validating the edited file-load provenance for "
                             f"{peer.node.display_text}"
                         )
-                        if peer.script_input_path:
-                            peer_candidate = self._replace_file_load_target_spec(
-                                self._root_spec_for_batch_peer(peer),
-                                peer,
-                                peer_candidate,
-                            )
+                        peer_candidate = self._replace_file_load_target_spec(
+                            self._root_spec_for_batch_peer(peer)
+                            if peer.script_input_path
+                            else peer.spec,
+                            peer,
+                            peer_candidate,
+                        )
                         validated_edits.append(
                             self._validated_edit(
                                 peer.node,
@@ -2671,14 +2243,32 @@ class _ProvenanceEditController:
                     except Exception as exc:
                         failures.append((peer, exc))
                 if failures and not self._confirm_apply_valid_batch(
-                    valid_peer_count=len(validated_edits) - 1,
+                    valid_peer_count=len(validated_edits)
+                    - focused_edit_count
+                    + len(native_changes)
+                    - focused_change_count,
                     failures=failures,
                 ):
                     return
-                publication.require_current_for_publication()
-                for edit in validated_edits:
-                    self._apply_validated_edit(edit)
-                publication.publish()
+                if not native_changes and not validated_edits:
+                    return
+                if graph is not self._manager._operations.graph or any(
+                    change.entry_id not in graph
+                    or graph.current_revision(change.entry_id)
+                    != native_displays[change.entry_id]
+                    for change in native_changes
+                ):
+                    raise RuntimeError(
+                        "An ImageTool changed while the file load editor was open. "
+                        "Reopen the editor to apply your change."
+                    )
+                with contextlib.ExitStack() as approval:
+                    approval.enter_context(
+                        self._manager._workspace_controller.local_provenance_change()
+                    )
+                    self._publish_history(
+                        native_changes, validated_edits, publication, approval
+                    )
             return
 
     def _edited_multiple_row_operations(
@@ -2690,6 +2280,7 @@ class _ProvenanceEditController:
         spec = self._display_spec_for_row(node, row)
         if spec is None:
             raise RuntimeError("No provenance spec is available")
+        spec = spec._for_operation_edit(ref)
         operation = spec._operation_for_ref(ref)
         if operation is None:
             raise RuntimeError("Selected operation is not available")
@@ -2710,12 +2301,12 @@ class _ProvenanceEditController:
             return (replacement,)
         dialog_match = _dialog_match_for_operation_ref(spec, ref)
         if dialog_match is None:
-            raise RuntimeError("No editing dialog is available for this step")
+            replacement = self._edited_bound_operation(operation)
+            return None if replacement is None else (replacement,)
         replacements = self._edited_native_operations(
             node,
             row,
             spec,
-            ref,
             dialog_match,
         )
         if replacements is None:
@@ -2734,7 +2325,15 @@ class _ProvenanceEditController:
         spec = self._display_spec_for_row(node, row)
         if spec is None:
             raise RuntimeError("No provenance spec is available")
-        operation = spec._operation_for_ref(ref)
+        if row.application_id is not None:
+            graph = self._manager._operations.graph
+            application = typing.cast(
+                "Application", graph.revision(row.application_id).producer
+            )
+            operation = application.operation
+        else:
+            spec = spec._for_operation_edit(ref)
+            operation = spec._operation_for_ref(ref)
         if operation is None:
             raise RuntimeError("Selected operation is not available")
         if isinstance(
@@ -2754,6 +2353,9 @@ class _ProvenanceEditController:
         if isinstance(operation, ConcatOperation):
             replacement = self._edited_concat_operation(operation)
             if replacement is None:
+                return
+            if row.application_id is not None:
+                graph.edit_application(node.uid, row.application_id, replacement)
                 return
             candidate = spec._replace_operation_ref(ref, (replacement,))
             root_candidate = self._root_candidate_for_row(node, row, candidate)
@@ -2775,19 +2377,46 @@ class _ProvenanceEditController:
             return
         dialog_match = _dialog_match_for_operation_ref(spec, ref)
         if dialog_match is None:
-            raise RuntimeError("No editing dialog is available for this step")
-        if not row.script_input_path and self._active_filter_ref(node, spec) == ref:
-            self._edit_active_filter(node, operation, dialog_match.dialog_cls)
+            replacement = self._edited_bound_operation(operation)
+            if replacement is None:
+                return
+            if row.application_id is not None:
+                self._manager._operations.edit_steps(
+                    (HistoryChange(node.uid, row.application_id, "edit", replacement),)
+                )
+            else:
+                candidate = spec._replace_operation_ref(ref, (replacement,))
+                self._validate_and_replace(
+                    node,
+                    row.scope,
+                    self._root_candidate_for_row(node, row, candidate),
+                    where="validating the edited calculation",
+                )
+            return
+        active: ToolProvenanceOperation | None = None
+        if row.application_id is not None:
+            active = graph.display_filter_for_edit(node.uid, row.application_id)
+        elif (
+            not row.script_input_path
+            and self._manager._operations.graph.active_filter_ref(node.uid, spec) == ref
+        ):
+            active = operation
+        if active is not None:
+            self._edit_active_filter(node, active, dialog_match.dialog_cls)
             return
 
         replacements = self._edited_native_operations(
             node,
             row,
             spec,
-            ref,
             dialog_match,
         )
         if replacements is None:
+            return
+        if row.application_id is not None:
+            graph = self._manager._operations.graph
+            change = graph.operation_change(node.uid, row.application_id, replacements)
+            graph.change_history((change,))
             return
         candidate = spec._replace_operation_range_ref(
             ref,
@@ -2831,24 +2460,19 @@ class _ProvenanceEditController:
         ref: _ProvenanceStepRef,
         operation: InterpolationOperation | InterpolationFromInputOperation,
     ) -> None:
-        if ref.operation_index is None or node.imagetool is None:
+        revision = row.application_id
+        if ref.operation_index is None or (revision is None and node.imagetool is None):
             raise RuntimeError("The interpolation target is not available")
-        target_name = (
-            spec.steps[ref.operation_index].input_bindings.get("target")
-            if isinstance(operation, InterpolationFromInputOperation)
-            else None
-        )
-        current_input = next(
-            (item for item in spec.replay_inputs if item.name == target_name), None
-        )
-        if (
-            isinstance(operation, InterpolationFromInputOperation)
-            and current_input is None
-        ):
-            raise RuntimeError("The interpolation step has no target input")
-        prefix_data = self._replay_candidate_result(
-            node, row.scope, spec._prefix_before_ref(ref)
-        ).data
+        graph = self._manager._operations.graph
+        current_input = None
+        if revision is None:
+            if isinstance(operation, InterpolationFromInputOperation):
+                current_input = spec.step_input(ref, "target")
+            prefix_data = self._replay_candidate_result(
+                node, row.scope, spec._prefix_before_ref(ref)
+            ).data
+        else:
+            prefix_data = graph.operation_input(revision, "data")
         temp_tool = erlab.interactive.imagetool.ImageTool(prefix_data)
         temp_tool.hide()
         dialog: dialogs.InterpolationDialog | None = None
@@ -2861,20 +2485,17 @@ class _ProvenanceEditController:
                 provenance_edit_manager_target=(self._manager, node.uid),
             )
             if isinstance(operation, InterpolationFromInputOperation):
-                bound_input = typing.cast("ScriptInput", current_input)
-                lineage = self._manager._lineage_controller
-                recorded_data = lineage._rebuild_script_provenance(
-                    script(
-                        start_label="Use recorded interpolation target",
-                        active_name=bound_input.name,
-                        root_input=bound_input,
-                    ),
-                    target_node_uid=node.uid,
-                    prefer_recorded_revisions=True,
-                ).data
+                if revision is not None:
+                    # Selecting the same window again must use its current grid.
+                    # Start with only the coordinates from this calculation.
+                    recorded_data = graph.operation_input(revision, "target")
+                else:
+                    recorded_data = graph.saved_operand(
+                        node.uid, typing.cast("ScriptInput", current_input)
+                    )
                 dialog.restore_manager_target(
                     operation,
-                    bound_input.node_uid,
+                    None if current_input is None else current_input.node_uid,
                     recorded_data=recorded_data,
                 )
             else:
@@ -2887,17 +2508,10 @@ class _ProvenanceEditController:
             if isinstance(replacement, InterpolationFromInputOperation):
                 selected_uid = dialog.target_tool_selector.current_uid
                 if selected_uid is None:
-                    if current_input is None:
+                    if not isinstance(operation, InterpolationFromInputOperation):
                         raise TypeError("Select a compatible target ImageTool")
                 else:
                     dialog._candidate_data(self._manager, selected_uid, prefix_data)
-                    if self._manager._dependency_tracker.transitively_depends_on(
-                        selected_uid, node.uid
-                    ):
-                        raise RuntimeError(
-                            "The selected target ImageTool would create a "
-                            "dependency cycle"
-                        )
         finally:
             if dialog is not None:
                 dialog.close()
@@ -2905,137 +2519,39 @@ class _ProvenanceEditController:
             temp_tool.close()
             temp_tool.deleteLater()
 
-        if isinstance(replacement, InterpolationFromInputOperation):
-            candidate = self._interpolation_named_input_spec(node, row, spec)
-            shared_input = target_name is not None and any(
-                index != ref.operation_index
-                and (
-                    target_name in candidate._step_input_names(step)
-                    or target_name in step.context_names
-                )
-                for index, step in enumerate(candidate.steps)
-            )
-            if target_name is None or shared_input:
-                used_names = {item.name for item in candidate.replay_inputs}
-                target_name = "target"
-                suffix = 1
-                while target_name in used_names:
-                    target_name = f"target_{suffix}"
-                    suffix += 1
-            target_input = (
-                typing.cast("ScriptInput", current_input).model_copy(
-                    update={"name": target_name}
-                )
-                if selected_uid is None
-                else self._manager._lineage_controller._script_input_for_node(
-                    self._manager._tool_graph.nodes[selected_uid],
-                    name=target_name,
-                    data_role="displayed",
-                )
-            )
-            inputs = [
-                item for item in candidate.replay_inputs if item.name != target_name
-            ]
-            inputs.append(target_input)
-            steps = list(candidate.steps)
-            previous_step = steps[ref.operation_index]
-            steps[ref.operation_index] = ReplayStep(
-                operation=replacement,
-                input_bindings={"target": target_name},
-                context_names=previous_step.context_names,
-            )
-            candidate = candidate.with_replay_inputs(inputs).model_copy(
-                update={"steps": tuple(steps)}
-            )
-        else:
-            candidate = spec._replace_operation_ref(ref, (replacement,))
-            if (
-                target_name is not None
-                and target_name != candidate.replay_primary_input
-                and not any(
-                    target_name in candidate._step_input_names(step)
-                    or target_name in step.context_names
-                    for step in candidate.steps
-                )
-            ):
-                candidate = candidate.with_replay_inputs(
-                    tuple(
-                        item
-                        for item in candidate.replay_inputs
-                        if item.name != target_name
-                    )
-                )
-        root_candidate = self._root_candidate_for_row(node, row, candidate)
-        scope = row.scope
-        if scope == "source" and not root_candidate.is_live_source:
-            scope = "display"
-        self._validate_and_replace(
-            node,
-            scope,
-            root_candidate,
-            where="validating the edited interpolation",
-        )
+        self._apply_input_edit(node, row, spec, ref, replacement, target=selected_uid)
 
-    def _interpolation_named_input_spec(
+    def _apply_input_edit(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
         row: _ProvenanceDisplayRow,
         spec: ToolProvenanceSpec,
-    ) -> ToolProvenanceSpec:
-        if spec.replay_primary_input is not None:
-            return spec
-        replay = spec.to_replay_spec()
-        names = {item.name for item in replay.replay_inputs}
-        input_name = "data"
-        suffix = 1
-        while input_name in names:
-            input_name = f"data_{suffix}"
-            suffix += 1
-
-        start_ref = _ProvenanceStepRef("operation", operation_index=0)
-        seed_spec = spec._prefix_before_ref(start_ref)
-        seed_data = self._replay_candidate_result(node, row.scope, seed_spec).data
-        seed_replay = seed_spec.to_replay_spec()
-        external_names = script_replay_source_input_names(seed_replay)
-        if external_names:
-            if row.scope == "source" and node.parent_uid is not None:
-                source_node = self._manager._parent_node(node)
-                source_inputs = tuple(
-                    self._manager._lineage_controller._script_input_for_node(
-                        source_node, name=name, data_role="source"
-                    )
-                    for name in external_names
-                )
-            else:
-                source_data = node.resolved_replay_source_data()
-                if source_data is None:
-                    raise RuntimeError("The interpolation input source is unavailable")
-                revision_id = self._manager._provenance_revisions.add(source_data)
-                source_inputs = tuple(
-                    ScriptInput(
-                        name=name,
-                        revision_id=revision_id,
-                        follow_source=False,
-                        data_role="source",
-                    )
-                    for name in external_names
-                )
-            seed_replay = seed_replay.with_replay_inputs(
-                (*seed_replay.replay_inputs, *source_inputs)
+        ref: _ProvenanceStepRef,
+        replacement: ToolProvenanceOperation,
+        **choices: str | None,
+    ) -> None:
+        graph = self._manager._operations.graph
+        with contextlib.ExitStack() as undo:
+            change = graph.change_operands(
+                node.uid,
+                row.application_id,
+                row.scope,
+                spec,
+                ref,
+                replacement,
+                {slot: uid for slot, uid in choices.items() if uid is not None},
+                undo,
             )
-        revision_id = self._manager._provenance_revisions.add(seed_data, seed_replay)
-        primary = ScriptInput(
-            name=input_name,
-            revision_id=revision_id,
-            provenance_spec=seed_replay.model_dump(mode="json"),
-        )
-        return script(
-            start_label=replay.start_label or "Interpolate ImageTool data",
-            active_name=replay.active_name or "derived",
-            root_input=primary,
-            script_inputs=replay.script_inputs,
-            steps=replay.steps,
-        )
+            if isinstance(change, HistoryChange):
+                graph.change_history([change])
+            else:
+                candidate = self._root_candidate_for_row(node, row, change)
+                self._validate_and_replace(
+                    node,
+                    row.scope,
+                    candidate,
+                )
+            undo.pop_all()
 
     def _edit_bound_shift_operation_row(
         self,
@@ -3045,25 +2561,22 @@ class _ProvenanceEditController:
         ref: _ProvenanceStepRef,
         operation: ShiftFromInputOperation,
     ) -> None:
-        if ref.operation_index is None or node.imagetool is None:
+        revision = row.application_id
+        if ref.operation_index is None or (revision is None and node.imagetool is None):
             raise RuntimeError("The bound shift target is not available")
-        step = spec.steps[ref.operation_index]
-        shift_name = step.input_bindings.get("shift")
-        if shift_name is None:
-            raise RuntimeError("The bound shift step has no shift input")
-        current_input = next(
-            (item for item in spec.replay_inputs if item.name == shift_name), None
-        )
-        if current_input is None:
-            raise RuntimeError("The bound shift input is not available")
-        prefix_data = self._replay_candidate_result(
-            node,
-            row.scope,
-            spec._prefix_before_ref(ref),
-        ).data
+        graph = self._manager._operations.graph
+        if revision is None:
+            current_input = spec.step_input(ref, "shift")
+            prefix_data = self._replay_candidate_result(
+                node, row.scope, spec._prefix_before_ref(ref)
+            ).data
+        else:
+            prefix_data = graph.operation_input(revision, "data")
+
         temp_tool = erlab.interactive.imagetool.ImageTool(prefix_data)
         temp_tool.hide()
         dialog: dialogs.ShiftDialog | None = None
+        selected_uid: str | None = None
         try:
             dialog = dialogs.ShiftDialog(
                 temp_tool.slicer_area,
@@ -3071,61 +2584,28 @@ class _ProvenanceEditController:
                 dialog_parent=self._manager,
                 provenance_edit_manager_target=(self._manager, node.uid),
             )
-            self._restore_bound_shift_dialog(dialog, operation, current_input.node_uid)
+            self._restore_bound_shift_dialog(
+                dialog, operation, current_input.node_uid if revision is None else None
+            )
+            if revision is not None:
+                dialog.use_recorded_shift()
             if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
                 return
-            if not dialog.uses_manager_shift:
-                raise TypeError("A bound shift step requires an ImageTool input")
-            selected_uid = dialog.shift_tool_selector.current_uid
-            if selected_uid is None:
-                raise TypeError("Select a compatible shift ImageTool")
-            dialog._candidate_data(self._manager, selected_uid, prefix_data)
-            if self._manager._dependency_tracker.transitively_depends_on(
-                selected_uid, node.uid
-            ):
-                raise RuntimeError(
-                    "The selected shift ImageTool would create a dependency cycle"
-                )
-            scalar_operation = dialog.source_transform_operation()
-            replacement = ShiftFromInputOperation(
-                negate=scalar_operation.negate,
-                along=scalar_operation.along,
-                shift_coords=scalar_operation.shift_coords,
-                keep_dim_order=scalar_operation.keep_dim_order,
-                assume_sorted=scalar_operation.assume_sorted,
-                order=scalar_operation.order,
-                mode=scalar_operation.mode,
-                cval=scalar_operation.cval,
-                prefilter=scalar_operation.prefilter,
-            )
+            if revision is None or not dialog.uses_recorded_shift:
+                if not dialog.uses_manager_shift:
+                    raise TypeError("A bound shift step requires an ImageTool input")
+                selected_uid = dialog.shift_tool_selector.current_uid
+                if selected_uid is None:
+                    raise TypeError("Select a compatible shift ImageTool")
+                dialog._candidate_data(self._manager, selected_uid, prefix_data)
+            replacement = dialog._bound_shift_operation()
         finally:
             if dialog is not None:
                 dialog.close()
                 dialog.deleteLater()
             temp_tool.close()
             temp_tool.deleteLater()
-        inputs = tuple(
-            self._manager._lineage_controller._script_input_for_node(
-                self._manager._tool_graph.nodes[selected_uid],
-                name=shift_name,
-                data_role=current_input.data_role,
-            )
-            if item.name == shift_name
-            else item
-            for item in spec.replay_inputs
-        )
-        steps = list(spec.steps)
-        steps[ref.operation_index] = step.model_copy(update={"operation": replacement})
-        candidate = spec.with_replay_inputs(inputs).model_copy(
-            update={"steps": tuple(steps)}
-        )
-        root_candidate = self._root_candidate_for_row(node, row, candidate)
-        self._validate_and_replace(
-            node,
-            row.scope,
-            root_candidate,
-            where="validating the edited bound shift",
-        )
+        self._apply_input_edit(node, row, spec, ref, replacement, shift=selected_uid)
 
     @staticmethod
     def _restore_bound_shift_dialog(
@@ -3163,14 +2643,27 @@ class _ProvenanceEditController:
         if shift_uid is not None:
             dialog.shift_tool_selector.set_current_uid(shift_uid)
 
-    def _edited_script_code_operation(
-        self,
-        operation: ScriptCodeOperation,
-    ) -> ScriptCodeOperation | None:
+    def _edited_code(self, operation: ToolProvenanceOperation) -> str | None:
         dialog = _ScriptCodeEditDialog(operation, self._manager)
-        if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
-            return None
-        return operation.model_copy(update={"code": dialog.code()})
+        try:
+            if dialog.exec() != int(QtWidgets.QDialog.DialogCode.Accepted):
+                return None
+            code = dialog.code()
+            return code if code != dialog.original else None
+        finally:
+            dialog.deleteLater()
+
+    def _edited_bound_operation(
+        self, operation: ToolProvenanceOperation
+    ) -> ToolProvenanceOperation | None:
+        code = self._edited_code(operation)
+        return None if code is None else _edited_step_operation(operation, code)
+
+    def _edited_script_code_operation(
+        self, operation: ScriptCodeOperation
+    ) -> ScriptCodeOperation | None:
+        code = self._edited_code(operation)
+        return None if code is None else operation.model_copy(update={"code": code})
 
     def _edited_concat_operation(
         self,
@@ -3268,29 +2761,20 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         row: _ProvenanceDisplayRow,
         spec: ToolProvenanceSpec,
-        ref: _ProvenanceStepRef,
         dialog_match: _OperationDialogMatch,
     ) -> list[ToolProvenanceOperation] | None:
-        operations = tuple(spec.operations[dialog_match.start : dialog_match.stop])
-        if not operations:
-            raise ValueError("No provenance operations were provided for editing")
-        start_ref = _ProvenanceStepRef(
-            "operation",
-            operation_index=dialog_match.start,
-        )
-        prefix_data = self._native_edit_seed_data_without_replay(
-            node,
+        operations, prefix_data = self._manager._operations.graph.editor_input(
+            node.uid,
             spec,
-            ref,
-            dialog_match,
-            operations,
+            dialog_match.start,
+            dialog_match.stop,
+            application_id=row.application_id,
+            nested=bool(row.script_input_path),
         )
-        if prefix_data is None:
+        if isinstance(prefix_data, ToolProvenanceSpec):
             try:
                 prefix_data = self._replay_candidate_result(
-                    node,
-                    row.scope,
-                    spec._prefix_before_ref(start_ref),
+                    node, row.scope, prefix_data
                 ).data
             except _TrustedProvenanceReplayCancelled:
                 raise
@@ -3326,143 +2810,6 @@ class _ProvenanceEditController:
                 temp_tool.close()
                 temp_tool.deleteLater()
 
-    def _native_edit_seed_data_without_replay(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        ref: _ProvenanceStepRef,
-        dialog_match: _OperationDialogMatch,
-        operations: Sequence[ToolProvenanceOperation],
-    ) -> xr.DataArray | None:
-        for seed_builder in (
-            self._terminal_current_data_edit_seed,
-            self._terminal_affine_coord_edit_seed,
-        ):
-            seed_data = seed_builder(node, spec, ref, dialog_match, operations)
-            if seed_data is not None:
-                return seed_data
-        return None
-
-    def _terminal_current_data_edit_seed(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        ref: _ProvenanceStepRef,
-        dialog_match: _OperationDialogMatch,
-        operations: Sequence[ToolProvenanceOperation],
-    ) -> xr.DataArray | None:
-        if len(operations) != 1:
-            return None
-        if dialog_match.stop != len(spec.operations):
-            return None
-        operation = operations[0]
-        if not any(
-            issubclass(dialog_match.dialog_cls, dialog_cls)
-            and isinstance(operation, operation_cls)
-            for dialog_cls, operation_cls in _NATIVE_TERMINAL_CURRENT_DATA_EDITORS
-        ):
-            return None
-        try:
-            data = node.current_source_data().copy(deep=False)
-        except Exception:
-            return None
-        if isinstance(
-            operation,
-            NormalizeOperation,
-        ) and not set(operation.dims).issubset(data.dims):
-            return None
-        if isinstance(
-            operation,
-            GaussianFilterOperation,
-        ):
-            if not set(operation.sigma).issubset(data.dims):
-                return None
-            try:
-                for dim in operation.sigma:
-                    coord = np.asarray(data[dim].values, dtype=np.float64)
-                    if (
-                        coord.size < 2
-                        or np.allclose(np.diff(coord), 0.0)
-                        or not erlab.utils.array.is_uniform_spaced(coord)
-                    ):
-                        return None
-            except Exception:
-                return None
-        if isinstance(
-            operation,
-            DivideByCoordOperation,
-        ):
-            if operation.coord_name not in data.coords:
-                return None
-            coord = data.coords[operation.coord_name]
-            if (
-                not set(coord.dims).issubset(data.dims)
-                or not np.issubdtype(coord.dtype, np.number)
-                or np.issubdtype(coord.dtype, np.complexfloating)
-            ):
-                return None
-        if isinstance(
-            operation,
-            SortByOperation,
-        ):
-            sort_keys = set(data.dims)
-            for name, coord in data.coords.items():
-                if (
-                    coord.ndim == 1
-                    and len(coord.dims) == 1
-                    and coord.dims[0] in data.dims
-                ):
-                    sort_keys.add(name)
-            if not all(key in sort_keys for key in operation.variables):
-                return None
-        return data
-
-    def _terminal_affine_coord_edit_seed(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        ref: _ProvenanceStepRef,
-        dialog_match: _OperationDialogMatch,
-        operations: Sequence[ToolProvenanceOperation],
-    ) -> xr.DataArray | None:
-        if not issubclass(dialog_match.dialog_cls, dialogs.AssignCoordsDialog):
-            return None
-        if len(operations) != 1:
-            return None
-        operation = operations[0]
-        if not isinstance(
-            operation,
-            AffineCoordOperation,
-        ):
-            return None
-        if operation.scale == 0.0:
-            return None
-        if operation.offset_coord == operation.coord_name:
-            return None
-
-        if dialog_match.stop != len(spec.operations):
-            return None
-
-        try:
-            data = node.current_source_data().copy(deep=False)
-            coord = data.coords[operation.coord_name]
-            coord_values = np.asarray(coord.values)
-            if not np.issubdtype(coord_values.dtype, np.number) or np.issubdtype(
-                coord_values.dtype,
-                np.complexfloating,
-            ):
-                return None
-            old_coord_values = (
-                coord_values - operation._resolved_offset(data)
-            ) / operation.scale
-            if not np.all(np.isfinite(old_coord_values)):
-                return None
-            return data.assign_coords(
-                {operation.coord_name: coord.copy(data=old_coord_values)}
-            )
-        except Exception:
-            return None
-
     @staticmethod
     def _restore_native_edit_dialog(
         dialog: dialogs._DataManipulationDialog,
@@ -3476,7 +2823,10 @@ class _ProvenanceEditController:
         if isinstance(dialog, dialogs.DataFilterDialog):
             if len(operations) != 1:
                 raise ValueError("Filter edit dialogs can only restore one operation")
-            dialog.restore_filter_operation(operations[0])
+            if isinstance(operations[0], DisplayFilter):
+                dialog._restore_display_filter(operations[0])
+            else:
+                dialog.restore_filter_operation(operations[0])
             return
         raise TypeError("Provenance edits require a transform or filter dialog")
 
@@ -3496,7 +2846,10 @@ class _ProvenanceEditController:
         ):
             raise RuntimeError("Active display filter is not editable")
         dialog = dialog_cls(node.slicer_area)
-        dialog.restore_filter_operation(operation)
+        if isinstance(operation, DisplayFilter):
+            dialog._restore_display_filter(operation)
+        else:
+            dialog.restore_filter_operation(operation)
         if dialog.exec() == int(QtWidgets.QDialog.DialogCode.Accepted):
             self._manager._update_info(uid=node.uid)
 
@@ -3527,6 +2880,14 @@ class _ProvenanceEditController:
         scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
     ) -> tuple[tuple[typing.Any, ...], tuple[typing.Any, ...]]:
+        entries = self._provenance_code_entries(
+            candidate,
+            node=node,
+            scope=scope,
+            resolve_inputs=True,
+        )
+        if not entries:
+            return (), ()
         current = (
             node.displayed_source_spec
             if scope == "source"
@@ -3540,22 +2901,14 @@ class _ProvenanceEditController:
                 scope=scope,
             )
         }
-        entries = self._provenance_code_entries(
-            candidate,
-            node=node,
-            scope=scope,
-        )
         edited_entries = tuple(
             entry
             for entry in entries
             if entry.document_identity() not in current_identities
         )
-        if scope == "source" and node.parent_uid is not None:
-            parent = self._manager._parent_node(node)
-            displayed_candidate = compose_display_provenance(
-                parent.displayed_provenance_spec,
-                candidate,
-                parent_data=parent.current_source_data(),
+        if edited_entries and scope == "source":
+            displayed_candidate = self._manager._operations.graph.selection_program(
+                node.uid, candidate
             )
             current_display_entries = self._provenance_code_entries(
                 node.displayed_provenance_spec,
@@ -3590,33 +2943,21 @@ class _ProvenanceEditController:
         node: _ImageToolWrapper | _ManagedWindowNode,
         scope: typing.Literal["display", "source"],
         resolve_inputs: bool = False,
-        prefer_recorded_revisions: bool = False,
     ) -> tuple[typing.Any, ...]:
-        node_path = (
-            self._manager._workspace_controller.saving._workspace_node_path_for_node(
-                node
-            )
+        from erlab.interactive.imagetool.manager._workspace._trust import (
+            node_location,
+            provenance_location,
         )
-        segment = "source/provenance" if scope == "source" else "provenance"
-        return provenance_code_trust_entries(
+
+        return self._manager._operations.graph.program_code(
             spec,
-            location_prefix=f"{node_path}/{segment}",
-            live_input_resolver=(
-                self._manager._lineage_controller._live_input_resolver(
-                    target_node_uid=node.uid,
-                    prefer_recorded_revisions=prefer_recorded_revisions,
-                )
-                if resolve_inputs
-                else None
+            location=(
+                f"{node_location(node.uid)}/source/provenance"
+                if scope == "source"
+                else provenance_location(self._manager, node.uid)
             ),
+            target=node.uid if resolve_inputs else None,
         )
-
-    @staticmethod
-    def _capability_authorizer(authorization: object | None):
-        def authorize(_entries: tuple[typing.Any, ...]) -> object | None:
-            return authorization
-
-        return authorize
 
     def _validated_edit(
         self,
@@ -3628,123 +2969,23 @@ class _ProvenanceEditController:
         authorization: object | None = None,
         retain_active_filter: bool = True,
         active_filter_ref: _ProvenanceStepRef | None = None,
-    ) -> _ValidatedProvenanceEdit:
-        if retain_active_filter:
-            base_candidate, filter_operation = self._split_active_filter(
-                node,
-                candidate,
-                active_filter_ref=active_filter_ref,
-            )
-        else:
-            base_candidate, filter_operation = candidate, None
+        filter_operation: ToolProvenanceOperation | None = None,
+    ) -> PreparedEdit:
         try:
-            replay_result = self._replay_candidate_result(
-                node,
-                scope,
-                base_candidate,
-                authorization=authorization,
-            )
-            source_data = replay_result.data
-            base_candidate = replay_result.provenance_spec
+            with self._report_replay_errors(candidate):
+                return self._manager._operations.graph.prepare_edit(
+                    node.uid,
+                    scope,
+                    candidate,
+                    authorization=authorization,
+                    display=filter_operation,
+                    retain_filter=retain_active_filter,
+                    active_filter_ref=active_filter_ref,
+                )
         except _TrustedProvenanceReplayCancelled:
             raise
         except Exception as exc:
-            replay_target = (
-                "provenance before the active display filter"
-                if filter_operation is not None
-                else "the requested provenance"
-            )
-            raise _ProvenanceReplayFailure(
-                f"{where}: replaying {replay_target}",
-                exc,
-            ) from exc
-        try:
-            erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(source_data)
-        except Exception as exc:
-            raise _ProvenanceReplayFailure(
-                f"{where}: validating the replayed ImageTool data",
-                exc,
-            ) from exc
-        if filter_operation is not None:
-            self._validate_filter_operation(
-                node,
-                source_data,
-                filter_operation,
-                where=where,
-            )
-        return _ValidatedProvenanceEdit(
-            node=node,
-            scope=scope,
-            data=source_data,
-            spec=base_candidate,
-            replay_result=replay_result,
-            filter_operation=filter_operation,
-            replace_filter=(
-                active_filter_ref is not None and filter_operation is not None
-            ),
-        )
-
-    def _validate_filter_operation(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        data: xr.DataArray,
-        operation: ToolProvenanceOperation,
-        *,
-        where: str,
-    ) -> None:
-        try:
-            if node.imagetool is not None:
-                node.slicer_area._filter_operation_result_for_replacement(
-                    data, operation
-                )
-                return
-            if isinstance(operation, ExtensionRoutineOperation):
-                self._manager._extensions.execution.run_operation(operation, data)
-            else:
-                operation.apply(data)
-        except Exception as exc:
-            raise _ProvenanceReplayFailure(
-                f"{where}: validating the active display filter",
-                exc,
-            ) from exc
-
-    def _apply_validated_edit(self, edit: _ValidatedProvenanceEdit) -> None:
-        if edit.recorded_revision is not None:
-            original_spec = edit.recorded_revision.provenance_spec
-            unchanged_recipe = _same_bound_provenance(
-                edit.spec, original_spec or full_data()
-            )
-            edit.node.replace_with_detached_data(
-                edit.data,
-                original_spec if unchanged_recipe else edit.spec,
-                replay_source_data=None,
-                restored_revision_id=(
-                    edit.recorded_revision.revision_id if unchanged_recipe else None
-                ),
-            )
-            self._manager._update_info(uid=edit.node.uid)
-            return
-        self._replace_node_data(
-            edit.node,
-            edit.scope,
-            edit.data,
-            edit.spec,
-            None if edit.replace_filter else edit.filter_operation,
-            on_commit=(
-                None
-                if edit.replay_result is None
-                else functools.partial(
-                    edit.replay_result.commit_revisions,
-                    self._manager._provenance_revisions,
-                )
-            ),
-        )
-        if edit.replace_filter:
-            edit.node.slicer_area.apply_filter_operation(
-                typing.cast("ToolProvenanceOperation", edit.filter_operation),
-                emit_edited=True,
-            )
-        self._manager._update_info(uid=edit.node.uid)
+            raise _ProvenanceReplayFailure(where, exc) from exc
 
     def _file_load_batch_peers(
         self,
@@ -3784,36 +3025,29 @@ class _ProvenanceEditController:
                 peer_node.uid == node.uid
                 or not self._node_editable(peer_node)
                 or (
-                    peer_node.parent_uid is not None
-                    and peer_node.source_spec is not None
+                    peer_node.source_spec is not None
+                    and peer_node.image_source_uid is not None
                 )
             ):
                 continue
-            peer_spec = peer_node.displayed_provenance_spec
-            if peer_spec is None or peer_spec.kind not in {"file", "script"}:
-                continue
-            peer_load_source = peer_spec.file_load_source
-            peer_replay_call = (
-                None if peer_load_source is None else peer_load_source.replay_call
-            )
-            if peer_load_source is None or peer_replay_call is None:
-                continue
-            if (
-                _normalized_path(pathlib.Path(peer_load_source.path).parent)
-                != source_folder
+            compatible = []
+            for target in self._file_load_targets(
+                peer_node, "display", peer_node.displayed_provenance_spec
             ):
-                continue
-            if not _same_replay_loader(replay_call, peer_replay_call):
-                continue
-            peers.append(
-                _FileLoadBatchPeer(
-                    node=peer_node,
-                    scope="display",
-                    spec=peer_spec,
-                    original_path=pathlib.Path(peer_load_source.path).expanduser(),
-                    loader_summary=_loader_summary(peer_load_source),
+                if target.revision_id is None and target.script_input_path:
+                    continue
+                target_source = target.spec.file_load_source
+                target_call = (
+                    None if target_source is None else target_source.replay_call
                 )
-            )
+                if (
+                    target_call is not None
+                    and _normalized_path(target.original_path.parent) == source_folder
+                    and _same_replay_loader(replay_call, target_call)
+                ):
+                    compatible.append(target)
+            if len(compatible) == 1:
+                peers.append(compatible[0])
         return tuple(peers)
 
     def _replay_candidate_result(
@@ -3823,160 +3057,31 @@ class _ProvenanceEditController:
         spec: ToolProvenanceSpec,
         *,
         authorization: object | None = None,
-    ) -> _ProvenanceReplayResult:
-        if spec.kind == "file":
-            return _ProvenanceReplayResult(self._replay_file_candidate(spec), spec)
-        if spec.kind in {"full_data", "public_data", "selection"}:
-            if any(
-                isinstance(
-                    operation,
-                    ScriptCodeOperation,
-                )
-                for operation in spec.operations
-            ):
-                return _ProvenanceReplayResult(
-                    self._replay_live_script_candidate(
-                        node,
-                        scope,
-                        spec,
-                        authorization=authorization,
-                    ),
-                    spec,
-                )
-            if scope == "source" and node.parent_uid is not None:
-                parent = self._manager._parent_node(node)
-                return _ProvenanceReplayResult(
-                    self._manager._lineage_controller._apply_provenance(
-                        spec,
-                        parent.current_source_data(),
-                        reason="apply this provenance order",
-                        authorization=authorization,
-                    ),
-                    spec,
-                )
-            parent_data = node.resolved_replay_source_data()
-            if parent_data is None:
-                raise RuntimeError("Live provenance needs a parent source to replay")
-            return _ProvenanceReplayResult(
-                self._manager._lineage_controller._apply_provenance(
-                    spec,
-                    parent_data,
-                    reason="apply this provenance order",
-                    authorization=authorization,
-                ),
+        files: FileReads | None = None,
+    ) -> ReplayResult:
+        with self._report_replay_errors(spec):
+            return self._manager._operations.graph.replay_edit(
+                node.uid,
+                scope,
                 spec,
-            )
-        if spec.kind == "script":
-            external_input_names = script_replay_source_input_names(spec)
-            if external_input_names:
-                source_data = node.resolved_replay_source_data()
-                if source_data is None:
-                    raise RuntimeError("Script provenance needs its replay source")
-                replay_inputs = dict.fromkeys(external_input_names, source_data)
-                return _ProvenanceReplayResult(
-                    replay_script_provenance(
-                        spec,
-                        replay_inputs,
-                        extension_executor=(
-                            self._manager._extensions.execution.run_operation
-                        ),
-                        extension_loader_executor=(
-                            self._manager._extensions.replay_loader
-                        ),
-                        authorize=(
-                            functools.partial(
-                                self._manager._lineage_controller._authorize_provenance_execution,
-                                reason="apply this provenance order",
-                            )
-                            if authorization is None
-                            else self._capability_authorizer(authorization)
-                        ),
-                    ),
-                    spec,
-                )
-            return self._manager._lineage_controller._rebuild_script_provenance(
-                spec,
-                target_node_uid=node.uid,
                 authorization=authorization,
-                prefer_recorded_revisions=True,
+                files=files,
             )
-        raise RuntimeError("Unsupported provenance kind")
-
-    def _replay_live_script_candidate(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        scope: typing.Literal["display", "source"],
-        spec: ToolProvenanceSpec,
-        *,
-        authorization: object | None = None,
-    ) -> xr.DataArray:
-        if scope == "source" and node.parent_uid is not None:
-            parent = self._manager._parent_node(node)
-            parent_data = parent.current_source_data()
-        else:
-            parent_data = node.resolved_replay_source_data()
-            if parent_data is None:
-                raise RuntimeError("Live provenance needs a parent source to replay")
-        data = parent_data.copy(deep=False)
-        replay_spec = script(
-            *spec.operations,
-            start_label="Replay live provenance",
-            seed_code="derived = data",
-            active_name="derived",
-        )
-        return replay_script_provenance(
-            replay_spec,
-            {
-                "data": data,
-                "derived": data,
-                "parent_data": parent_data,
-            },
-            authorize=(
-                functools.partial(
-                    self._manager._lineage_controller._authorize_provenance_execution,
-                    reason="apply this provenance order",
-                )
-                if authorization is None
-                else self._capability_authorizer(authorization)
-            ),
-            extension_executor=self._manager._extensions.execution.run_operation,
-            extension_loader_executor=self._manager._extensions.replay_loader,
-        )
 
     @staticmethod
-    def _live_script_step_spec(
-        operation: ScriptCodeOperation,
-    ) -> ToolProvenanceSpec:
-        return script(
-            operation,
-            start_label=operation.label,
-            seed_code="derived = data",
-            active_name="derived",
-        )
-
-    def _replay_file_candidate(
-        self,
-        spec: ToolProvenanceSpec,
-    ) -> xr.DataArray:
+    @contextlib.contextmanager
+    def _report_replay_errors(spec: ToolProvenanceSpec):
         load_source = spec.file_load_source
-        if load_source is not None:
+        if spec.kind == "file" and load_source is not None:
             source_path = pathlib.Path(load_source.path)
             if not source_path.exists():
                 raise _MissingProvenanceSourceFileError(source_path)
         with warnings.catch_warnings(record=True) as replay_warnings:
             warnings.simplefilter("always")
             try:
-                return replay_file_provenance(
-                    spec,
-                    extension_executor=(
-                        self._manager._extensions.execution.run_operation
-                    ),
-                    extension_loader_executor=(self._manager._extensions.replay_loader),
-                    authorize=functools.partial(
-                        self._manager._lineage_controller._authorize_provenance_execution,
-                        reason="reload this file provenance",
-                    ),
-                )
+                yield
+            except CancelledError as exc:
+                raise _TrustedProvenanceReplayCancelled from exc
             except Exception as exc:
                 if warning_details := _replay_warning_details(replay_warnings):
                     exc.add_note(
@@ -3984,95 +3089,6 @@ class _ProvenanceEditController:
                         f"{warning_details}"
                     )
                 raise
-
-    def _replace_node_data(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        scope: typing.Literal["display", "source"],
-        data: xr.DataArray,
-        spec: ToolProvenanceSpec,
-        filter_operation: ToolProvenanceOperation | None,
-        *,
-        on_commit: Callable[[], None] | None = None,
-        metadata_operations: Sequence[ToolProvenanceOperation] = (),
-    ) -> None:
-        if not node.materialize_pending_workspace_payload():
-            raise RuntimeError(
-                "Could not read this ImageTool's saved data from the workspace file."
-            )
-        if node.imagetool is None:
-            raise RuntimeError("ImageTool is not available for editing")
-        preserve_filter = filter_operation is not None
-        if scope == "source":
-            live_spec = require_live_source_spec(spec)
-            if live_spec is None or node.parent_uid is None:
-                raise RuntimeError("Source-bound edits need live source provenance")
-            parent = self._manager._parent_node(node)
-            parent_data = parent.current_source_data()
-            displayed = compose_display_provenance(
-                parent.displayed_provenance_spec,
-                live_spec,
-                parent_data=parent_data,
-            )
-            node.revision_id_for_role("source")
-            with node._suspend_snapshot_updates():
-                node.set_source_binding(
-                    live_spec,
-                    auto_update=node.source_auto_update,
-                    state="fresh",
-                    provenance_spec=displayed,
-                )
-            node._replace_imagetool_data(
-                data,
-                displayed,
-                propagate_descendants=True,
-                preserve_filter=preserve_filter,
-                metadata_operations=metadata_operations,
-            )
-            return
-        replay_source_data = node.resolved_replay_source_data()
-        node.replace_with_detached_data(
-            data,
-            spec,
-            preserve_filter=preserve_filter,
-            replay_source_data=replay_source_data,
-            on_commit=on_commit,
-            metadata_operations=metadata_operations,
-        )
-
-    def _active_filter_ref(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-    ) -> _ProvenanceStepRef | None:
-        if node.imagetool is None:
-            return None
-        active = node.slicer_area._accepted_filter_provenance_operation
-        if active is None:
-            return None
-        for ref, operation in reversed(tuple(iter_operation_refs(spec))):
-            if operation == active:
-                return ref
-        return None
-
-    def _split_active_filter(
-        self,
-        node: _ImageToolWrapper | _ManagedWindowNode,
-        spec: ToolProvenanceSpec,
-        *,
-        active_filter_ref: _ProvenanceStepRef | None = None,
-    ) -> tuple[
-        ToolProvenanceSpec,
-        ToolProvenanceOperation | None,
-    ]:
-        active_ref = active_filter_ref or self._active_filter_ref(node, spec)
-        if active_ref is None:
-            return spec, None
-        active_operation = spec._operation_for_ref(active_ref)
-        if active_operation is None:
-            return spec, None
-        base_spec = spec._replace_operation_ref(active_ref, ())
-        return base_spec, active_operation
 
     def _confirm_revert(self) -> bool:
         msg_box = QtWidgets.QMessageBox(self._manager)
@@ -4170,23 +3186,18 @@ class _ProvenanceEditController:
         unchanged_reason: str | None = None,
     ) -> None:
         exc_text = "".join(traceback.TracebackException.from_exception(exc).format())
-        where = (
-            exc.where
+        reason = (
+            failure_message(exc.cause, where=exc.where)
             if isinstance(exc, _ProvenanceReplayFailure)
-            else "replaying the requested provenance"
+            else failure_message(exc)
         )
         if unchanged_reason is None:
-            unchanged_reason = (
-                "The current ImageTool data was left unchanged because the requested "
-                "provenance could not be replayed. Use Revert to This Step to drop "
-                "later provenance, or adjust the earlier steps so the full chain is "
-                "valid again."
-            )
+            unchanged_reason = "The ImageTool data is unchanged."
         dialog = erlab.interactive.utils.MessageDialog(
             self._manager,
             title=title,
             text=text,
-            informative_text=f"Failed while: {where}\n\n{unchanged_reason}",
+            informative_text=f"{reason}\n\n{unchanged_reason}",
             detailed_text=erlab.interactive.utils._format_traceback(exc_text),
             buttons=QtWidgets.QDialogButtonBox.StandardButton.Ok,
             icon_pixmap=QtWidgets.QStyle.StandardPixmap.SP_MessageBoxWarning,
@@ -4206,7 +3217,10 @@ class _ProvenanceEditController:
         if (
             root_spec is not None
             and row.script_input_path
-            and self._script_input_path_spec(root_spec, row.script_input_path) is None
+            and self._manager._provenance_revisions.history_at(
+                root_spec, row.script_input_path
+            )
+            is None
         ):
             root_spec = self._root_candidate_for_row(node, row, root_spec)
         if root_spec is None:
@@ -4292,6 +3306,7 @@ class _ProvenanceEditController:
                         "source file"
                     ),
                     row=repair_row,
+                    file_revision=target.revision_id,
                     batch_peers=tuple(batch_peer_by_id.values()),
                     batch_apply_default=bool(checked_batch_peer_ids),
                     checked_batch_peer_ids=checked_batch_peer_ids,

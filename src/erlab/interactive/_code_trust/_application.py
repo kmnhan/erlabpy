@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import os
@@ -10,6 +11,7 @@ import typing
 
 from qtpy import QtCore
 
+from erlab._code_trust import CodeTrustReason
 from erlab.interactive._code_trust._api import (
     _document_trust,
     _document_trust_after_save,
@@ -17,11 +19,10 @@ from erlab.interactive._code_trust._api import (
     document_trust_has_trusted_lineage,
     manifest_has_code,
 )
-from erlab.interactive._code_trust._core import CodeTrustReason
 from erlab.interactive._code_trust._notary import CodeTrustError, CodeTrustNotary
 
 if typing.TYPE_CHECKING:
-    from erlab.interactive._code_trust._core import CodeTrustManifest
+    from erlab._code_trust import CodeTrustManifest
 
 _CODE_TRUST_DIRECTORY_ENV_VAR = "ERLAB_CODE_TRUST_DIRECTORY"
 _APPLICATION_DATA_DIRECTORY_NAME = "ImageTool Manager"
@@ -124,6 +125,11 @@ def save_document_trust(
         except (CodeTrustError, RuntimeError):
             logger.warning("Could not store durable code trust", exc_info=True)
             signature_stored = False
+        else:
+            if trust.reason == CodeTrustReason.SIGNATURE:
+                # The complete signed bytes matched above. Keep the immutable
+                # identities and use the fresh entry contexts from this save.
+                return dataclasses.replace(trust, manifest=manifest), True
     return (
         _document_trust_after_save(
             trust,

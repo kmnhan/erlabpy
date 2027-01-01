@@ -514,7 +514,7 @@ def test_edge_adaptive_uses_per_edc_ranges(
     gold: xr.DataArray, use_dask: bool, normalize: bool
 ) -> None:
     if use_dask:
-        gold = gold.chunk(alpha=1)
+        gold = gold.chunk(alpha=1, eV=10)
 
     result = edge(
         gold,
@@ -739,7 +739,58 @@ def test_spline_return_edge_preserves_complete_descending_coordinate(
     xr.testing.assert_identical(actual, (2.0 * data.theta).rename(None))
 
 
-def test_evaluate_edge_model_preserves_dataarray_name() -> None:
+@pytest.mark.parametrize("spline_fit", [False, True])
+def test_edge_model_data_on_new_grid(tmp_path, spline_fit: bool) -> None:
+    angle = np.linspace(-2.0, 2.0, 11)
+    center = xr.DataArray(
+        0.002 * angle**2 + 0.01 * angle + 0.1,
+        dims="beta",
+        coords={"beta": angle, "sample": 5},
+    )
+    if spline_fit:
+        fit = gold_mod.spline_from_edge(
+            center, weights=np.ones_like(angle), lam=1.0, along="beta"
+        )
+    else:
+        fit = gold_mod.poly_from_edge(center, degree=2, along="beta")
+    if not spline_fit:
+        # The editor displays the model even if the summary table is missing.
+        fit["modelfit_coefficients"] = xr.full_like(fit.modelfit_coefficients, np.nan)
+    model = gold_mod.edge_model_data(fit)
+    path = tmp_path / "edge.nc"
+    model.to_netcdf(path)
+    restored = xr.load_dataarray(path)
+    target = xr.DataArray(
+        np.arange(70.0).reshape(7, 10),
+        dims=("beta", "eV"),
+        coords={
+            "beta": np.linspace(2.5, -2.5, 7),
+            "eV": np.linspace(-0.2, 0.2, 10),
+            "temperature": 6,
+        },
+    )
+
+    xr.testing.assert_identical(
+        gold_mod.evaluate_edge(target, restored, along="beta"),
+        gold_mod.evaluate_edge(target, fit, along="beta"),
+    )
+    xr.testing.assert_identical(
+        correct_with_edge(target, restored, along="beta"),
+        correct_with_edge(target, fit, along="beta"),
+    )
+    xr.testing.assert_identical(restored, model)
+
+
+def test_edge_model_data_rejects_unrecognized_coefficients() -> None:
+    fit = xr.Dataset(
+        {"modelfit_coefficients": ("param", [0.2, 0.1])},
+        coords={"param": ["c1", "c0"]},
+    )
+    with pytest.raises(ValueError, match="polynomial edge fit"):
+        gold_mod.edge_model_data(fit)
+
+
+def test_evaluate_edge_preserves_dataarray_name() -> None:
     data = xr.DataArray(
         np.ones((3, 4)),
         dims=("alpha", "eV"),
@@ -752,7 +803,7 @@ def test_evaluate_edge_model_preserves_dataarray_name() -> None:
         name="calibration",
     )
 
-    actual = gold_mod._evaluate_edge_model(data, evaluated)
+    actual = gold_mod.evaluate_edge(data, evaluated)
 
     xr.testing.assert_identical(actual, evaluated)
 
@@ -1278,6 +1329,23 @@ def test_quick_fit_plot_fwhm_span_matches_resolution(gold) -> None:
     plt.close(fig)
 
 
+def test_poly_from_edge_split_angles() -> None:
+    alpha = np.linspace(-12, 12, 9)
+    centers = xr.DataArray(
+        [0.1 + 0.002 * alpha, 0.2 - 0.003 * alpha],
+        coords={"hv": [20, 25], "alpha": alpha},
+    )
+    weights = xr.ones_like(centers)
+    expected = gold_mod.poly_from_edge(centers, weights=weights, degree=1)
+    result = gold_mod.poly_from_edge(
+        centers.chunk(hv=1, alpha=3), weights=weights.chunk(hv=1, alpha=4), degree=1
+    )
+    assert result.modelfit_coefficients.chunksizes["hv"] == (1, 1)
+    xr.testing.assert_allclose(
+        result.modelfit_coefficients.compute(), expected.modelfit_coefficients
+    )
+
+
 def test_quick_fit_descending_eV_range_selection_matches_ascending(gold) -> None:
     gold_desc = gold.isel(eV=slice(None, None, -1)).assign_coords(eV=gold.eV[::-1])
 
@@ -1291,7 +1359,7 @@ def test_quick_fit_descending_eV_range_selection_matches_ascending(gold) -> None
         plot=False,
     )
     desc = quick_fit(
-        gold_desc,
+        gold_desc.chunk(eV=10),
         eV_range=(-0.2, 0.2),
         temp=100.0,
         resolution=1e-2,
@@ -1300,6 +1368,8 @@ def test_quick_fit_descending_eV_range_selection_matches_ascending(gold) -> None
         plot=False,
     )
 
+    assert desc.modelfit_data.chunks is not None
+    desc = desc.compute()
     assert desc.modelfit_data.sizes["eV"] == asc.modelfit_data.sizes["eV"]
 
     center = float(desc.modelfit_coefficients.sel(param="center"))
@@ -1333,3 +1403,18 @@ def test_quick_fit(
     )
     plt.close()
     assert ds.modelfit_results.item().success
+
+
+def test_binned_edge_reads_temperature_from_original_scan(gold):
+    scan = gold.assign_attrs(sample_temp=100.0)
+    options = {
+        "angle_range": (-12.0, 12.0),
+        "eV_range": (-0.1, 0.1),
+        "bin_size": (2, 1),
+        "progress": False,
+    }
+    with xr.set_options(keep_attrs=False):
+        measured = edge(scan, **options)
+        explicit = edge(scan, temp=100.0, **options)
+    for actual, expected in zip(measured, explicit, strict=True):
+        xr.testing.assert_identical(actual, expected)

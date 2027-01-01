@@ -1,0 +1,4160 @@
+"""Compile exported Python from recorded operations and user scripts."""
+
+from __future__ import annotations
+import __future__
+
+import ast
+import builtins
+import hashlib
+import io
+import json
+import keyword
+import pathlib
+import re
+import sys
+import tokenize
+import typing
+import uuid
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+
+import numpy as np
+
+from erlab._provenance._code import (
+    _REPLAY_ALIASES,
+    _REPLAY_FRAMEWORK_IMPORTS,
+    _SCRIPT_REPLAY_ALLOWED_BUILTINS,
+    _BindingState,
+    _code_stores_name,
+    _CodeAnalysis,
+    _CodeAnalyzer,
+    _CodeBindingEffects,
+    _CurrentScopeNames,
+    _expression_starts_with_name,
+    _incoming_binding_names,
+    _replace_code_identifiers,
+    _ScopedNameReplacer,
+    _script_codes_output_name,
+    _simplify_display_code,
+    _statement_load_count,
+    _statement_store_count,
+    _symbol_table_dependencies,
+    _validate_script_replay_code,
+)
+from erlab._provenance._model import (
+    _EMPTY_SELECTIONS,
+    ReplayStep,
+    ScriptInput,
+    ToolProvenanceSpec,
+    _assignment_code,
+    _normalize_legacy_script_input,
+    _script_input_reference_text,
+    parse_tool_provenance_spec,
+)
+from erlab._provenance._records import Application
+from erlab._provenance._trust import provenance_operation_requires_code_trust
+
+if typing.TYPE_CHECKING:
+    import xarray as xr
+
+    from erlab._provenance import FileVersion
+    from erlab._provenance._document import RecordedHistory
+    from erlab._provenance._operations import ScriptCodeOperation
+    from erlab._provenance._records import WatchedInput
+
+
+class ReplayGraphError(Exception):
+    """Raised when provenance cannot be compiled, emitted, or replayed."""
+
+
+class InputChoiceRequired(ReplayGraphError):
+    """The selected code can be copied after the user chooses an operand."""
+
+
+class ReplayStore(typing.Protocol):
+    """Read stored programs and detach the requested graph branches together."""
+
+    def input_producer(self, item: ScriptInput) -> ToolProvenanceSpec | None: ...
+    def has_native_producer(self, revision_id: str) -> bool: ...
+    def watched_input(self, key: str) -> WatchedInput | None: ...
+    def output_name(self, key: str) -> str: ...
+    def recorded_history(self, roots: Mapping[str, str]) -> RecordedHistory: ...
+
+
+_T = typing.TypeVar("_T")
+_R = typing.TypeVar("_R")
+
+
+def _memoized_by_identity(resolver: Callable[[_T], _R]) -> Callable[[_T], _R]:
+    cache: dict[int, tuple[_T, _R]] = {}
+
+    def resolve(value: _T) -> _R:
+        key = id(value)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached[1]
+        result = resolver(value)
+        cache[key] = (value, result)
+        return result
+
+    return resolve
+
+
+class _ReplayInputs:
+    """Resolve each script once and collect native roots during the name scan."""
+
+    def __init__(
+        self,
+        store: ReplayStore | None = None,
+        *,
+        compiled: Mapping[str, str] | None = None,
+    ) -> None:
+        self.store = store
+        self.compiled = compiled
+        self.scripts: dict[str, ToolProvenanceSpec | None] = {}
+        self.inline = _memoized_by_identity(ScriptInput.parsed_provenance_spec)
+        self.roots: dict[str, str] = {}
+        self.history: RecordedHistory | None = None
+        self.selected: dict[int, dict[str, None]] = {}
+
+    def script(self, item: ScriptInput) -> ToolProvenanceSpec | None:
+        key = item.producer_revision_id
+        if key is None or self.store is None:
+            return self.inline(item)
+        if key not in self.scripts:
+            if (
+                self.store.has_native_producer(key)
+                or self.store.watched_input(key) is not None
+            ):
+                self.roots[key] = self.store.output_name(key)
+                self.scripts[key] = None
+            else:
+                self.scripts[key] = self.store.input_producer(item)
+        return self.scripts[key]
+
+    def recorded(self) -> RecordedHistory | None:
+        if self.history is None and self.roots and self.store is not None:
+            self.history = self.store.recorded_history(self.roots)
+        return self.history
+
+
+class SelectedProvenanceScope(typing.NamedTuple):
+    spec: ToolProvenanceSpec
+    input_scopes: Mapping[str, int]
+
+
+class _NotebookBinding(typing.NamedTuple):
+    scope: int | None
+    name: str
+    available: bool = True
+
+
+class ReplayNode:
+    __slots__ = (
+        "cacheable",
+        "key",
+        "kind",
+        "parents",
+        "payload",
+    )
+
+    def __init__(
+        self,
+        key: str,
+        kind: str,
+        *,
+        parents: Sequence[str] = (),
+        cacheable: bool = True,
+        payload: Mapping[str, typing.Any] | None = None,
+    ) -> None:
+        self.key = key
+        self.kind = kind
+        self.parents = tuple(parents)
+        self.cacheable = cacheable
+        self.payload = dict(payload or {})
+
+
+class ReplayInputBoundary(typing.NamedTuple):
+    original: ScriptInput
+    refreshed: ScriptInput
+    provenance_spec: ToolProvenanceSpec | None
+    raw_key: str
+    sources: tuple[tuple[str, ToolProvenanceSpec], ...]
+    capture_raw: bool
+    value_role: typing.Literal["raw", "resolved"] = "raw"
+    capture_resolved: bool = False
+
+    @property
+    def output_key(self) -> str:
+        return self.sources[-1][0] if self.sources else self.raw_key
+
+
+class _ProgramBuilder:
+    """Read a saved expression in dependency order with one key per value."""
+
+    __slots__ = (
+        "_cacheable_keys",
+        "_external_names",
+        "_input_producers",
+        "_recorded",
+        "_reserved_names",
+        "aliases",
+        "display",
+        "input_boundaries",
+        "output_key",
+        "size",
+        "source_module_futures",
+        "trusted_user_code",
+    )
+
+    def __init__(
+        self,
+        *,
+        reserved_names: set[str] | None = None,
+        display: bool = False,
+        trusted_user_code: bool = False,
+    ) -> None:
+        self.size = 0
+        self.input_boundaries: list[ReplayInputBoundary] = []
+        self._cacheable_keys: dict[str, str] = {}
+        self._external_names: set[str] = set()
+        self._reserved_names = set(reserved_names or ())
+        self._input_producers: dict[str, str | None] = {}
+        self._recorded: dict[int, dict[str, str]] = {}
+        self.aliases: list[tuple[str, str]] = []
+        self.display = bool(display)
+        self.trusted_user_code = bool(trusted_user_code)
+        self.output_key: str | None = None
+        self.source_module_futures: list[frozenset[str]] = []
+
+    @property
+    def reserved_names(self) -> set[str]:
+        return set(self._reserved_names)
+
+    @property
+    def external_names(self) -> set[str]:
+        """Return names that emitted script code receives from its caller."""
+        return set(self._external_names)
+
+    def add_image(self, key: str) -> str:
+        return self.add_node(f"{key}:image", "image", parents=(key,))
+
+    def add_compute(self, key: str) -> str:
+        from erlab._provenance._operations import ComputeOperation
+
+        return self.add_node(
+            f"{key}:compute",
+            "operation",
+            parents=(key, key),
+            payload={"operation": ComputeOperation(), "input_bindings": ()},
+        )
+
+    def add_watch(self, key: str, revision: str, watch: WatchedInput) -> str:
+        """Name an external frame and apply its recorded conversion for display."""
+        source = self.add_node(
+            f"watch:{revision}",
+            "external_input",
+            payload={"name": watch.variable, "watch": watch, "revision": revision},
+        )
+        return self.add_node(
+            key, "watched_input", parents=(source,), payload={"watch": watch}
+        )
+
+    def add_alias(self, public_name: str, key: str) -> None:
+        if _is_semantic_replay_name(public_name):
+            self.aliases.append((public_name, key))
+
+    def add_node(
+        self,
+        key: str,
+        kind: str,
+        *,
+        parents: Sequence[str] = (),
+        cacheable: bool = True,
+        payload: Mapping[str, typing.Any] | None = None,
+    ) -> str:
+        if cacheable and key in self._cacheable_keys:
+            return self._cacheable_keys[key]
+
+        node_key = key if cacheable else f"{key}#{self.size}"
+        node = ReplayNode(
+            node_key,
+            kind,
+            parents=parents,
+            cacheable=cacheable,
+            payload=payload,
+        )
+        self._emit(node)
+        self.size += 1
+        if cacheable:
+            self._cacheable_keys[key] = node_key
+        return node_key
+
+    def _emit(self, node: ReplayNode) -> None:
+        raise NotImplementedError
+
+
+class ReplayGraph(_ProgramBuilder):
+    """Notebook expressions and references for rendering or inspection."""
+
+    __slots__ = ("nodes",)
+
+    def __init__(
+        self,
+        *,
+        reserved_names: set[str] | None = None,
+        display: bool = False,
+        trusted_user_code: bool = False,
+    ) -> None:
+        super().__init__(
+            reserved_names=reserved_names,
+            display=display,
+            trusted_user_code=trusted_user_code,
+        )
+        self.nodes: list[ReplayNode] = []
+
+    def _emit(self, node: ReplayNode) -> None:
+        self.nodes.append(node)
+
+    def required_input_keys(self, name: str | None = None) -> tuple[str, ...]:
+        """Return graph inputs that emitted code must receive from its caller."""
+        return tuple(
+            node.key
+            for node in self.nodes
+            if node.kind in {"caller_input", "external_input"}
+            and "watch" not in node.payload
+            and (name is None or node.payload["name"] == name)
+        )
+
+
+class ResolvedReplayInput(typing.NamedTuple):
+    data: xr.DataArray
+    script_input: ScriptInput
+    data_role: typing.Literal["raw", "resolved"] = "raw"
+
+
+LiveInputResolver = Callable[[ScriptInput], ResolvedReplayInput | None]
+_REPLAY_PROTECTED_NAMES = {
+    "__builtins__",
+    "lmfit",
+    "load_script",
+    *_REPLAY_FRAMEWORK_IMPORTS,
+    *_SCRIPT_REPLAY_ALLOWED_BUILTINS,
+}
+_REPLAY_CANONICAL_IMPORT_TARGETS = {
+    "erlab": {"module:erlab"},
+    "era": {"module:erlab.analysis", "from:erlab:analysis"},
+    "eri": {"module:erlab.interactive", "from:erlab:interactive"},
+    "eplt": {"module:erlab.plotting", "from:erlab:plotting"},
+    "lmfit": {"module:lmfit"},
+    "np": {"module:numpy"},
+    "numpy": {"module:numpy"},
+    "xr": {"module:xarray"},
+    "xarray": {"module:xarray"},
+}
+_REPLAY_RESERVED_PUBLIC_NAMES = {"data", "derived", "tools"}
+_REPLAY_TEMP_PREFIX = "_itool_replay_"
+_FILE_LOAD_OUTPUT_SENTINEL = "_itool_file_load_output"
+
+
+def _canonical_key(kind: str, payload: Mapping[str, typing.Any]) -> str:
+    canonical_payload = json.dumps(
+        {"kind": kind, **dict(payload)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+    return f"canonical-sha256:{digest}"
+
+
+def _is_semantic_replay_name(name: str) -> bool:
+    return (
+        name.isidentifier()
+        and not keyword.iskeyword(name)
+        and name not in _REPLAY_RESERVED_PUBLIC_NAMES
+        and not name.startswith("data_")
+        and not name.startswith(_REPLAY_TEMP_PREFIX)
+        and not name.startswith("__")
+    )
+
+
+def _reserved_names_from_spec(
+    spec: ToolProvenanceSpec | None,
+    replay_inputs: _ReplayInputs,
+    *,
+    external_input_names: Collection[str] = (),
+    live_input_resolver: LiveInputResolver | None = None,
+) -> set[str]:
+    if spec is None:
+        return set()
+    names: set[str] = set()
+    pending = [(spec, frozenset(external_input_names), spec.recorded_inputs)]
+    visited: set[tuple[int, frozenset[str]]] = set()
+    while pending:
+        current, external, history = pending.pop()
+        key = (id(current), external)
+        if key in visited:
+            continue
+        visited.add(key)
+        if current.active_name is not None:
+            names.add(current.active_name)
+        if recording := current._recording:
+            for labels in recording.input_names.values():
+                names.update(labels.values())
+            continue
+        if current.recorded_inputs is not None:
+            history = current.recorded_inputs
+            for labels in history.input_names.values():
+                names.update(labels.values())
+        for script_input in reversed(current.replay_inputs):
+            names.add(script_input.name)
+            if script_input.name in external or (
+                live_input_resolver is not None
+                and live_input_resolver(script_input) is not None
+            ):
+                continue
+            if (
+                history is not None
+                and (revision := script_input.producer_revision_id) is not None
+                and revision in history.roots
+            ):
+                replay_inputs.selected.setdefault(id(history), {})[revision] = None
+                continue
+            nested = replay_inputs.script(script_input)
+            if nested is not None:
+                pending.append((nested, frozenset(), history))
+    return names
+
+
+def _statement_scope_names(stmt: ast.stmt) -> _CurrentScopeNames:
+    names = _CurrentScopeNames()
+    names.visit(stmt)
+    return names
+
+
+def _parse_replay_code(
+    code: str, *, kind: str = "Script", analyzer: _CodeAnalyzer | None = None
+) -> _CodeAnalysis:
+    try:
+        return (analyzer or _CodeAnalyzer())(code)
+    except SyntaxError as exc:
+        raise ReplayGraphError(f"{kind} replay code is not valid Python") from exc
+
+
+def _script_function_dependencies(
+    code: str, *, analysis: _CodeAnalysis | None = None
+) -> dict[tuple[str, int], set[str]]:
+    table = (analysis or _parse_replay_code(code)).symbols
+
+    output: dict[tuple[str, int], set[str]] = {}
+    for child in table.get_children():
+        if child.get_type() != "function":
+            continue
+        output[(child.get_name(), child.get_lineno())] = _symbol_table_dependencies(
+            child
+        )
+    return output
+
+
+def _validate_script_code_names(
+    code: str,
+    available_names: set[str],
+    function_dependencies: dict[str, set[str]],
+    *,
+    external_name_candidates: Collection[str] | None = (),
+    analysis: _CodeAnalysis | None = None,
+) -> set[str]:
+    """Validate reads and return permitted names supplied by the caller.
+
+    ``None`` permits every unresolved name. A collection permits only its members.
+    Deferred function dependencies are checked when the function is first read.
+    """
+    analysis = analysis or _parse_replay_code(code)
+    external_names: set[str] = set()
+
+    def require_binding(name: str, state: _BindingState) -> _BindingState:
+        if name not in state.available:
+            if name not in state.deleted and (
+                external_name_candidates is None or name in external_name_candidates
+            ):
+                state = state._replace(available=state.available | {name})
+                external_names.add(name)
+            else:
+                raise ReplayGraphError(
+                    f"Script provenance references unresolved name {name!r}"
+                )
+        return state
+
+    def require(
+        name: str, state: _BindingState, visiting: set[str] | None = None
+    ) -> _BindingState:
+        state = require_binding(name, state)
+        deps = state.functions.get(name)
+        if not deps:
+            return state
+        if visiting is None:
+            visiting = set()
+        if name in visiting:
+            return state
+        visiting.add(name)
+        for dependency in sorted(deps):
+            state = require(dependency, state, visiting)
+        visiting.remove(name)
+        return state
+
+    effects = _CodeBindingEffects(
+        read=require,
+        require_binding=require_binding,
+        functions=_script_function_dependencies(code, analysis=analysis),
+    )
+    final = effects.block(
+        analysis.module.body,
+        _BindingState(
+            available=frozenset(available_names),
+            functions={
+                name: frozenset(deps) for name, deps in function_dependencies.items()
+            },
+        ),
+    ).get("normal")
+    if final is not None:
+        available_names.clear()
+        available_names.update(final.available)
+        function_dependencies.clear()
+        function_dependencies.update(
+            (name, set(deps)) for name, deps in final.functions.items()
+        )
+    return external_names
+
+
+def _simple_name_assignment(code: str) -> tuple[str, str] | None:
+    try:
+        module = ast.parse(code, mode="exec")
+    except SyntaxError:
+        return None
+    if len(module.body) != 1:
+        return None
+    stmt = module.body[0]
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        return None
+    target = stmt.targets[0]
+    if isinstance(target, ast.Name) and isinstance(stmt.value, ast.Name):
+        return target.id, stmt.value.id
+    return None
+
+
+def _name_binding_is_needed(
+    codes: Sequence[str], name: str, *, code_analyzer: _CodeAnalyzer | None = None
+) -> bool:
+    """Return whether later code needs an incoming binding before replacing it."""
+    analyzer = code_analyzer or _CodeAnalyzer()
+    for code in codes:
+        analysis = _parse_replay_code(code, analyzer=analyzer)
+        if name in analysis.incoming_reads or name in analysis.incoming_bindings:
+            return True
+        if name in analysis.definite_writes:
+            return False
+    return False
+
+
+def _validate_script_provenance(
+    spec: ToolProvenanceSpec,
+    *,
+    external_input_names: set[str] | None = None,
+    allow_external_names: bool = False,
+    strict_replay_code: bool = True,
+    code_analyzer: _CodeAnalyzer | None = None,
+) -> tuple[set[str], set[str]]:
+    """Validate a script recipe and return all and seed-only caller names.
+
+    Display seeds can start from caller variables. Later replay steps keep their
+    normal strict name checks, except for ``load_script`` because generated extension
+    setup owns that import name.
+    """
+    code_analyzer = code_analyzer or _CodeAnalyzer()
+    if spec.kind != "script":
+        raise ReplayGraphError("Expected script provenance")
+    if spec.active_name is None:
+        raise ReplayGraphError(
+            "Script provenance cannot be replayed without active_name"
+        )
+    builtin_names = set(_SCRIPT_REPLAY_ALLOWED_BUILTINS)
+    if not strict_replay_code:
+        builtin_names.update(vars(builtins))
+
+    implicit_framework_names = {
+        "erlab",
+        "np",
+        "numpy",
+        "xr",
+        "xarray",
+        *_REPLAY_ALIASES,
+    }
+    available_names = set(builtin_names)
+    if not allow_external_names:
+        available_names.update(implicit_framework_names)
+    if spec.script_inputs:
+        available_names.update(script_input.name for script_input in spec.script_inputs)
+    elif external_input_names is not None:
+        available_names.update(external_input_names)
+
+    function_dependencies: dict[str, set[str]] = {}
+    caller_names: set[str] = set()
+    seed_caller_names: set[str] = set()
+    has_replay_step = False
+    active_available = spec.active_name in available_names
+    current_name: str | None = spec.primary_input
+    if current_name is None and active_available:
+        current_name = spec.active_name
+
+    if spec.seed_code:
+        has_replay_step = True
+        if strict_replay_code:
+            try:
+                _validate_script_replay_code(spec.seed_code)
+            except (TypeError, ValueError) as exc:
+                raise ReplayGraphError(str(exc)) from exc
+        seed_caller_names = _validate_script_code_names(
+            spec.seed_code,
+            available_names,
+            function_dependencies,
+            external_name_candidates=None if allow_external_names else (),
+            analysis=_parse_replay_code(spec.seed_code, analyzer=code_analyzer),
+        )
+        caller_names.update(seed_caller_names)
+        if allow_external_names:
+            available_names.update(implicit_framework_names)
+        active_available = active_available or _code_stores_name(
+            spec.seed_code, spec.active_name
+        )
+        current_name = _script_codes_output_name(
+            (spec.seed_code,),
+            active_name=spec.active_name,
+            current_name=current_name,
+        )
+    for index, step in enumerate(spec.steps):
+        operation = step.operation
+        if step.context_names:
+            if current_name is None:
+                raise ReplayGraphError("Script provenance has no replay code")
+            available_names.update(step.context_names)
+        if getattr(operation, "op", None) == "script_code":
+            script_operation = typing.cast("ScriptCodeOperation", operation)
+            if not script_operation.copyable or script_operation.code is None:
+                raise ReplayGraphError("Script provenance contains non-replayable code")
+            has_replay_step = True
+            uses_implicit_imports = script_operation.uses_implicit_framework_imports
+            operation_available_names = available_names
+            implicit_names_added: set[str] = set()
+            if uses_implicit_imports:
+                operation_available_names = set(available_names)
+                implicit_names_added = implicit_framework_names - available_names
+                operation_available_names.update(implicit_framework_names)
+            external_name_candidates: Collection[str] | None = ()
+            if allow_external_names:
+                external_name_candidates = None
+            if strict_replay_code:
+                try:
+                    _validate_script_replay_code(script_operation.code)
+                except (TypeError, ValueError) as exc:
+                    raise ReplayGraphError(str(exc)) from exc
+            caller_names.update(
+                _validate_script_code_names(
+                    script_operation.code,
+                    operation_available_names,
+                    function_dependencies,
+                    external_name_candidates=external_name_candidates,
+                    analysis=_parse_replay_code(
+                        script_operation.code, analyzer=code_analyzer
+                    ),
+                )
+            )
+            if uses_implicit_imports:
+                available_names.update(
+                    name
+                    for name in operation_available_names
+                    if name not in implicit_names_added
+                    or _code_stores_name(script_operation.code, name)
+                )
+            active_available = active_available or _code_stores_name(
+                script_operation.code, spec.active_name
+            )
+            current_name = _script_codes_output_name(
+                (script_operation.code,),
+                active_name=spec.active_name,
+                current_name=current_name,
+            )
+            continue
+        if current_name is None:
+            raise ReplayGraphError("Script provenance has no replay code")
+        if step.input_bindings:
+            missing_names = set(step.input_bindings.values()) - available_names
+            if missing_names:
+                raise ReplayGraphError(
+                    f"Replay step input binding is unavailable: {min(missing_names)!r}"
+                )
+        elif not operation.live_applicable:
+            raise ReplayGraphError(
+                "Script provenance contains non-replayable operation"
+            )
+        has_replay_step = True
+        available_names.add(current_name)
+        final = index == len(spec.steps) - 1
+        preferred_name = operation.replay_step_output_name(final=final)
+        if preferred_name is not None:
+            current_name = preferred_name
+            available_names.add(preferred_name)
+            active_available = preferred_name == spec.active_name
+        elif final:
+            current_name = spec.active_name
+            active_available = True
+        else:
+            active_available = active_available or current_name == spec.active_name
+    if not has_replay_step and spec.primary_input is None:
+        raise ReplayGraphError("Script provenance has no replay code")
+    if not active_available and current_name != spec.active_name:
+        raise ReplayGraphError("Script provenance has no replay code")
+    return caller_names, seed_caller_names
+
+
+def _file_seed_code_parts(seed_code: str, active_name: str) -> tuple[str | None, str]:
+
+    def module_code(
+        body: Sequence[ast.stmt],
+        *,
+        strip_standard_imports: bool = False,
+    ) -> str | None:
+        if not body:
+            return None
+        if strip_standard_imports:
+            filtered_body: list[ast.stmt] = []
+            for stmt in body:
+                if isinstance(stmt, ast.Import):
+                    names = [
+                        alias
+                        for alias in stmt.names
+                        if alias.name != "erlab" or alias.asname not in {None, "erlab"}
+                    ]
+                    if names:
+                        stmt = ast.Import(names=names)
+                        filtered_body.append(stmt)
+                    continue
+                filtered_body.append(stmt)
+            body = filtered_body
+            if not body:
+                return None
+        module = ast.Module(body=list(body), type_ignores=[])
+        return ast.unparse(ast.fix_missing_locations(module))
+
+    try:
+        module = ast.parse(seed_code, mode="exec")
+    except SyntaxError as exc:
+        raise ReplayGraphError("File replay code is not valid Python") from exc
+
+    output_stmt_idx = next(
+        (
+            idx
+            for idx, stmt in enumerate(module.body)
+            if _statement_store_count(stmt, active_name) > 0
+        ),
+        None,
+    )
+    if output_stmt_idx is None:
+        raise ReplayGraphError("File replay code does not assign its output")
+
+    setup_code = module_code(
+        module.body[:output_stmt_idx],
+        strip_standard_imports=True,
+    )
+    load_code = module_code(module.body[output_stmt_idx:])
+    if load_code is None:
+        raise ReplayGraphError("File replay code does not assign its output")
+    return setup_code, load_code
+
+
+def _single_assignment_output_name(code: str) -> str | None:
+    try:
+        module = ast.parse(code, mode="exec")
+    except SyntaxError:
+        return None
+    output_name: str | None = None
+    for stmt in module.body:
+        target: ast.expr | None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+        elif isinstance(stmt, ast.AnnAssign):
+            target = stmt.target
+        else:
+            continue
+        if not isinstance(target, ast.Name):
+            return None
+        if output_name is not None:
+            return None
+        output_name = target.id
+    return output_name
+
+
+def _canonical_file_load_code(code: str, output_name: str) -> str:
+    module = ast.parse(code, mode="exec")
+
+    class FileLoadOutputCanonicalizer(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.Name:
+            if node.id == output_name:
+                return ast.copy_location(
+                    ast.Name(_FILE_LOAD_OUTPUT_SENTINEL, ctx=node.ctx),
+                    node,
+                )
+            return node
+
+    canonical = typing.cast("ast.Module", FileLoadOutputCanonicalizer().visit(module))
+    return ast.unparse(ast.fix_missing_locations(canonical))
+
+
+def _file_load_key_payload(
+    load_source: typing.Any,
+    *,
+    setup_code: str | None,
+    load_code: str | None,
+    active_name: str,
+) -> dict[str, typing.Any]:
+    payload = typing.cast(
+        "dict[str, typing.Any]",
+        load_source.model_dump(mode="json"),
+    )
+    if _is_extension_loader_source(load_source):
+        payload["load_code"] = None
+        payload["setup_code"] = None
+    else:
+        payload["setup_code"] = setup_code
+        payload["load_code"] = (
+            None
+            if load_code is None
+            else _canonical_file_load_code(load_code, active_name)
+        )
+    return payload
+
+
+def _is_extension_loader_source(load_source: typing.Any) -> bool:
+    replay_call = getattr(load_source, "replay_call", None)
+    return replay_call is not None and replay_call.kind == "extension_loader"
+
+
+def _is_extension_loader_node(node: ReplayNode) -> bool:
+    return node.kind == "file_load" and _is_extension_loader_source(
+        node.payload.get("load_source")
+    )
+
+
+def _add_file_load_node(
+    graph: _ProgramBuilder,
+    load_source: typing.Any,
+    *,
+    setup_code: str | None,
+    load_code: str | None,
+    active_name: str,
+    key: str | None = None,
+    backing: FileVersion | None = None,
+) -> str:
+    if _is_extension_loader_source(load_source):
+        setup_code = None
+        load_code = None
+    setup_key = None
+    if setup_code:
+        setup_key = graph.add_node(
+            _canonical_key("setup", {"code": setup_code}),
+            "setup",
+            payload={"code": setup_code},
+        )
+    if key is None:
+        key = _canonical_key(
+            "file_load",
+            _file_load_key_payload(
+                load_source,
+                setup_code=setup_code,
+                load_code=load_code,
+                active_name=active_name,
+            ),
+        )
+    return graph.add_node(
+        key,
+        "file_load",
+        parents=() if setup_key is None else (setup_key,),
+        payload={
+            "active_name": active_name,
+            "load_source": load_source,
+            "load_code": load_code,
+            **({"backing": backing} if backing is not None else {}),
+        },
+    )
+
+
+def _compile_operation(
+    graph: _ProgramBuilder,
+    step: ReplayStep,
+    parent: str,
+    contexts: dict[int, str],
+    previous_policy: str | None,
+    *,
+    receiver: str | None = None,
+    bindings: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the input view and all slots before the output can replace a name."""
+    legacy = step.legacy_context
+    context = parent
+    policy = step.input_policy
+    if legacy is not None:
+        if legacy.index not in contexts:
+            policy = legacy.input_policy
+        context = contexts.setdefault(legacy.index, parent)
+    if policy in {"current", "restored"} and (legacy or policy != previous_policy):
+        kind = "full_data" if policy == "current" else "public_data"
+        parent = graph.add_node(
+            _canonical_key("source_view", {"parent": parent, "source_kind": kind}),
+            "source_view",
+            parents=(parent,),
+            payload={"source_kind": kind},
+        )
+        if legacy is None:
+            context = parent
+    inputs: tuple[tuple[str, str], ...] = ()
+    if step.input_bindings:
+        if bindings is None:
+            raise ReplayGraphError("A named input needs a script scope")
+        try:
+            inputs = tuple(
+                (slot, bindings[step.input_bindings[slot]])
+                for slot in step.operation.input_slots()
+            )
+        except KeyError as exc:
+            raise ReplayGraphError(
+                f"Bound replay input {exc.args[0]!r} is unavailable"
+            ) from exc
+    payload = {
+        "input_bindings": inputs,
+        "legacy_parent_context": legacy is not None,
+        "operation": step.operation,
+    }
+    return graph.add_node(
+        _canonical_key(
+            "operation",
+            {
+                **payload,
+                "operation": step.operation.model_dump(mode="json"),
+                "parent": parent,
+                "context": context,
+            },
+        ),
+        "operation",
+        parents=(parent, context, *(key for _, key in inputs)),
+        payload={**payload, "receiver": receiver, "input_names": step.input_bindings},
+    )
+
+
+def _compile_replay_steps(
+    graph: _ProgramBuilder,
+    current_key: str,
+    replay_steps: Sequence[ReplayStep],
+    *,
+    display: bool,
+) -> str:
+    contexts: dict[int, str] = {}
+    previous: str | None = None
+    for step in replay_steps:
+        if (
+            not display
+            or step.operation.derivation_entry().code not in _EMPTY_SELECTIONS
+        ):
+            current_key = _compile_operation(
+                graph, step, current_key, contexts, previous
+            )
+        previous = step.input_policy
+    return current_key
+
+
+def _validate_external_input_name(name: str) -> None:
+    if name in _REPLAY_PROTECTED_NAMES:
+        raise ReplayGraphError(
+            f"External provenance input {name!r} conflicts with a replay global"
+        )
+
+
+def _add_external_input_node(
+    graph: _ProgramBuilder,
+    script_input: typing.Any,
+) -> str:
+    """Add and transform one display-only caller-provided input."""
+    _validate_external_input_name(script_input.name)
+    input_revision = script_input.revision_id or script_input.node_snapshot_token
+    has_stable_identity = input_revision is not None
+    identity = (
+        (
+            script_input.node_uid,
+            script_input.data_role,
+            input_revision,
+        )
+        if has_stable_identity
+        else uuid.uuid4().hex
+    )
+    input_key = graph.add_node(
+        f"external_input:{identity!r}",
+        "external_input",
+        cacheable=has_stable_identity,
+        payload={"name": script_input.name},
+    )
+    source_spec = script_input.parsed_source_spec()
+    if source_spec is None:
+        return input_key
+    return _compile_replay_steps(
+        graph,
+        input_key,
+        ReplayStep.from_source_spec(source_spec),
+        display=True,
+    )
+
+
+def _script_seed_file_load_parts(
+    seed_code: str,
+    *,
+    active_name: str,
+    load_source: typing.Any,
+) -> tuple[str | None, str, str] | None:
+    if getattr(load_source, "replay_call", None) is None:
+        return None
+    seed_output_name = _script_codes_output_name(
+        (seed_code,),
+        active_name=active_name,
+        current_name=None,
+    )
+    if seed_output_name is None:
+        return None
+    try:
+        seed_setup_code, seed_load_code = _file_seed_code_parts(
+            seed_code,
+            seed_output_name,
+        )
+    except ReplayGraphError:
+        return None
+
+    recorded_load_code = getattr(load_source, "load_code", None)
+    if recorded_load_code is None:
+        return None
+    recorded_output_name = _single_assignment_output_name(recorded_load_code)
+    if recorded_output_name is None:
+        return None
+    try:
+        recorded_setup_code, recorded_load_part = _file_seed_code_parts(
+            recorded_load_code,
+            recorded_output_name,
+        )
+    except ReplayGraphError:
+        return None
+
+    if (recorded_setup_code or None) != (seed_setup_code or None):
+        return None
+    if _canonical_file_load_code(
+        recorded_load_part,
+        recorded_output_name,
+    ) != _canonical_file_load_code(seed_load_code, seed_output_name):
+        return None
+    return seed_setup_code, seed_load_code, seed_output_name
+
+
+def _operation_replay_code(
+    operation: typing.Any,
+    *,
+    active_name: str,
+    context_name: str,
+    parent_name: str | None = None,
+    bound_inputs: Mapping[str, str] | None = None,
+    reserved_names: Collection[str] = (),
+) -> str:
+    input_name = active_name if parent_name is None else parent_name
+    kwargs: dict[str, typing.Any] = {
+        "output_name": active_name,
+        "source_name": context_name,
+        "reserved_names": _REPLAY_PROTECTED_NAMES.union(reserved_names),
+    }
+    if bound_inputs:
+        kwargs["bound_inputs"] = bound_inputs
+    try:
+        code = operation.replay_code(input_name, **kwargs)
+    except (AttributeError, NotImplementedError, TypeError, ValueError) as exc:
+        raise ReplayGraphError("Operation does not provide replay code") from exc
+    if code is None:
+        raise ReplayGraphError("Operation does not provide replay code")
+    try:
+        ast.parse(code, mode="exec")
+    except SyntaxError as exc:
+        raise ReplayGraphError("Operation replay code is not valid Python") from exc
+    if not _code_stores_name(code, active_name) and not (
+        input_name == active_name
+        and getattr(operation, "statement_mutates_input", False)
+    ):
+        raise ReplayGraphError("Operation replay code does not assign its output")
+    return code
+
+
+def _script_value_revision(item: ScriptInput) -> str | None:
+    """Only a checkpoint of the actual slot value establishes object identity."""
+    if item.resolved_revision_id is not None:
+        return item.resolved_revision_id
+    if item.source_spec is None:
+        return item.revision_id
+    return None
+
+
+def _compile_script_input(
+    graph: _ProgramBuilder,
+    script_input: ScriptInput,
+    *,
+    display: bool,
+    trusted_user_code: bool,
+    structured_file_replay: bool,
+    external_inputs: Mapping[str, xr.DataArray] | None,
+    live_input_resolver: LiveInputResolver | None,
+    allow_unresolved_inputs: bool,
+    replay_inputs: _ReplayInputs,
+    code_analyzer: _CodeAnalyzer,
+    recorded_inputs: RecordedHistory | None = None,
+) -> tuple[str, str | None]:
+    live_data = None
+    refreshed = _normalize_legacy_script_input(script_input)
+    key = script_input.producer_revision_id
+    history = recorded_inputs
+    if key is not None and (history is None or key not in history.roots):
+        # Pasting can pair an imported input with a local destination.
+        history = replay_inputs.recorded()
+    input_spec = None
+    live_resolved = False
+    value_role: typing.Literal["raw", "resolved"] = "raw"
+    capture_resolved = False
+    external = external_inputs is not None and script_input.name in external_inputs
+    capture_raw = False
+    if external:
+        live_data = (external_inputs or {})[script_input.name]
+    elif (
+        live_input_resolver is not None
+        and (resolved := live_input_resolver(script_input)) is not None
+    ):
+        live_resolved = True
+        live_data, refreshed, value_role = resolved
+    if external or live_resolved:
+        raw_key = graph.add_node(
+            f"live_input:{uuid.uuid4().hex}",
+            "live_input",
+            cacheable=False,
+            payload={"data": live_data},
+        )
+    elif history is not None and key is not None and key in history.roots:
+        from erlab._provenance._recorded_code import _compile_recorded_history
+
+        raw_key = _compile_recorded_history(
+            graph,
+            history,
+            root=key,
+            selected=replay_inputs.selected.get(id(history)),
+            store=replay_inputs.store
+            if history is replay_inputs.history and display
+            else None,
+            external_inputs=external_inputs,
+            allow_unresolved_inputs=allow_unresolved_inputs,
+        )
+    elif (
+        replay_inputs.compiled is not None
+        and key is not None
+        and key in replay_inputs.compiled
+    ):
+        # This script is a checkpoint within the same recorded calculation.
+        raw_key = replay_inputs.compiled[key]
+    else:
+        input_spec = replay_inputs.script(script_input)
+        if input_spec is None:
+            if allow_unresolved_inputs:
+                raw_key = graph.add_node(
+                    f"unresolved_input:{script_input.name}",
+                    "live_input",
+                    cacheable=False,
+                    payload={"data": None},
+                )
+            elif display:
+                return _add_external_input_node(
+                    graph, script_input
+                ), _script_value_revision(script_input)
+            else:
+                raise ReplayGraphError(
+                    f"{_script_input_reference_text(script_input)} does not contain "
+                    "recorded source provenance"
+                )
+        else:
+            if input_spec.kind not in {"file", "script"}:
+                raise ReplayGraphError(
+                    f"{_script_input_reference_text(script_input)} does not contain "
+                    "reloadable script or file provenance"
+                )
+            revision = script_input.producer_revision_id
+            if revision is not None and revision in graph._input_producers:
+                existing = graph._input_producers[revision]
+                if existing is None:
+                    raise ReplayGraphError("Cycle in recorded input provenance")
+                raw_key = existing
+            else:
+                if revision is not None:
+                    graph._input_producers[revision] = None
+                raw_key = _compile_spec(
+                    graph,
+                    input_spec,
+                    display=display,
+                    trusted_user_code=trusted_user_code,
+                    structured_file_replay=structured_file_replay,
+                    external_inputs=None,
+                    live_input_resolver=live_input_resolver,
+                    allow_unresolved_inputs=allow_unresolved_inputs,
+                    replay_inputs=replay_inputs,
+                    code_analyzer=code_analyzer,
+                    recorded_inputs=recorded_inputs,
+                )
+                if revision is not None:
+                    graph._input_producers[revision] = raw_key
+            value_role = refreshed.fallback_role
+            capture_raw = value_role == "raw"
+            capture_resolved = value_role == "resolved"
+            refreshed = refreshed.model_copy(
+                update={
+                    "node_uid": None,
+                    "node_snapshot_token": None,
+                    "revision_id": None if capture_raw else refreshed.revision_id,
+                    "resolved_revision_id": None,
+                }
+            )
+    source = (
+        None if external or value_role == "resolved" else refreshed.parsed_source_spec()
+    )
+    sources = []
+    if source is not None:
+        for end in range(len(source.operations) + 1):
+            prefix = source.model_copy(
+                update={"source_operations": source.operations[:end]}
+            )
+            key = _compile_replay_steps(
+                graph, raw_key, ReplayStep.from_source_spec(prefix), display=display
+            )
+            sources.append((key, prefix))
+    boundary = ReplayInputBoundary(
+        script_input,
+        refreshed,
+        input_spec,
+        raw_key,
+        tuple(sources),
+        capture_raw,
+        value_role,
+        capture_resolved,
+    )
+    graph.input_boundaries.append(boundary)
+    if display:
+        graph.add_alias(script_input.name, boundary.output_key)
+    return boundary.output_key, _script_value_revision(
+        refreshed if live_resolved else script_input
+    )
+
+
+def _can_interleave(step: ReplayStep) -> bool:
+    """Allow a unary transform to run between statements in one Python scope."""
+    operation = step.operation
+    return (
+        operation.live_applicable
+        and not step.input_bindings
+        and not step.context_names
+        and step.input_policy is None
+        and step.legacy_context is None
+        and operation.replay_step_output_name(final=False) is None
+        and getattr(operation, "op", None) != "extension_routine"
+        and not provenance_operation_requires_code_trust(operation)
+    )
+
+
+def _python_continuations(steps: Sequence[ReplayStep]) -> set[int]:
+    """Find statements and transforms that can continue a preceding Python block."""
+    indices = set()
+    pending = False
+    for index in reversed(range(len(steps))):
+        step = steps[index]
+        # A composed script binds its own names to the preceding result.
+        if step.context_names:
+            pending = False
+            continue
+        pending = getattr(step.operation, "op", None) == "script_code" or (
+            pending and _can_interleave(step)
+        )
+        if pending:
+            indices.add(index)
+    return indices
+
+
+def _compile_spec(
+    graph: _ProgramBuilder,
+    spec: typing.Any,
+    *,
+    display: bool,
+    trusted_user_code: bool,
+    structured_file_replay: bool,
+    external_inputs: Mapping[str, xr.DataArray] | None,
+    live_input_resolver: LiveInputResolver | None,
+    allow_unresolved_inputs: bool,
+    replay_inputs: _ReplayInputs,
+    caller_bindings: Collection[str] | None = None,
+    notebook_names: Mapping[str, str] | None = None,
+    code_analyzer: _CodeAnalyzer | None = None,
+    recorded_inputs: RecordedHistory | None = None,
+) -> str:
+    code_analyzer = code_analyzer or _CodeAnalyzer()
+    parsed = parse_tool_provenance_spec(spec)
+    if parsed is None:
+        raise ReplayGraphError("Expected provenance spec")
+    if recording := parsed._recording:
+        from erlab._provenance._recorded_code import _compile_recorded_history
+
+        return _compile_recorded_history(
+            graph,
+            recording,
+            external_inputs=external_inputs,
+            allow_unresolved_inputs=allow_unresolved_inputs,
+        )
+    parsed = parsed.as_bound_script()
+    try:
+        parsed._check_kind_fields()
+    except (TypeError, ValueError) as exc:
+        raise ReplayGraphError(str(exc)) from exc
+
+    for step in parsed.steps:
+        if getattr(step.operation, "op", None) == "script_code":
+            code = getattr(step.operation, "code", None)
+            if isinstance(code, str):
+                graph.source_module_futures.append(
+                    _module_future_imports(code, code_analyzer=code_analyzer)
+                )
+
+    if parsed.kind == "file":
+        load_source = parsed.file_load_source
+        if load_source is None:
+            raise ReplayGraphError("File provenance has no load source")
+        active_name = typing.cast("str", parsed.active_name)
+        structured_replay = load_source.replay_call is not None
+        extension_loader = _is_extension_loader_source(load_source)
+        if (
+            parsed.seed_code
+            and not extension_loader
+            and not (structured_replay and structured_file_replay)
+        ):
+            graph.source_module_futures.append(
+                _module_future_imports(parsed.seed_code, code_analyzer=code_analyzer)
+            )
+        setup_code, load_code = (
+            (None, None)
+            if extension_loader
+            or (structured_replay and structured_file_replay)
+            or parsed.seed_code is None
+            else _file_seed_code_parts(parsed.seed_code, active_name)
+        )
+        current_key = _add_file_load_node(
+            graph,
+            load_source,
+            setup_code=setup_code,
+            load_code=load_code,
+            active_name=active_name,
+        )
+        steps = parsed.steps
+        call = load_source.replay_call
+        if (
+            call is not None
+            and call.computed_after is not None
+            and call.computed_after <= len(steps)
+        ):
+            from erlab._provenance._operations import ComputeOperation
+
+            # Preserve the storage seen by later operations without loading
+            # unselected planes of a high-dimensional scan.
+            index = call.computed_after
+            compute = ReplayStep(operation=ComputeOperation(), input_policy="current")
+            steps = (*steps[:index], compute, *steps[index:])
+        return _compile_replay_steps(graph, current_key, steps, display=display)
+
+    if parsed.kind == "script":
+        caller_names, seed_caller_names = _validate_script_provenance(
+            parsed,
+            external_input_names=set(external_inputs or ()),
+            allow_external_names=display
+            and not parsed.script_inputs
+            and not external_inputs
+            and parsed.file_load_source is None,
+            strict_replay_code=not display and not trusted_user_code,
+            code_analyzer=code_analyzer,
+        )
+        graph._external_names.update(caller_names)
+        bindings: dict[str, str] = {}
+        # Two inputs can share a file read without sharing a mutable Python
+        # array. Only a recorded revision or an explicit alias links the names.
+        identities: dict[str, object] = {}
+        if parsed.script_inputs:
+            notebook_names = notebook_names or {}
+            for script_input in parsed.script_inputs:
+                if caller_bindings is not None:
+                    # Selected steps receive the named values from the notebook.
+                    # Renaming a variable does not replace its recorded revision.
+                    name = notebook_names.get(script_input.name, script_input.name)
+                    input_key = graph.add_node(
+                        _canonical_key("caller_input", {"name": name}),
+                        "caller_input",
+                        payload={"name": name},
+                    )
+                    # A new primary or a result from another selected scope
+                    # replaces its recorded value. Other inputs retain it.
+                    revision = (
+                        None
+                        if script_input.name == parsed.primary_input
+                        or script_input.name in caller_bindings
+                        else _script_value_revision(
+                            _normalize_legacy_script_input(script_input)
+                        )
+                    )
+                else:
+                    input_key, revision = _compile_script_input(
+                        graph,
+                        script_input,
+                        display=display,
+                        trusted_user_code=trusted_user_code,
+                        structured_file_replay=structured_file_replay,
+                        external_inputs=external_inputs,
+                        live_input_resolver=live_input_resolver,
+                        allow_unresolved_inputs=allow_unresolved_inputs,
+                        replay_inputs=replay_inputs,
+                        code_analyzer=code_analyzer,
+                        recorded_inputs=parsed.recorded_inputs or recorded_inputs,
+                    )
+                bindings[script_input.name] = input_key
+                if revision is not None:
+                    # Explicit caller overrides can supply distinct values for
+                    # slots that previously referred to one revision.
+                    supplied = (
+                        None
+                        if external_inputs is None
+                        else external_inputs.get(script_input.name)
+                    )
+                    identities[script_input.name] = (
+                        revision,
+                        script_input.node_uid if script_input.follow_source else None,
+                        script_input.data_role,
+                        script_input.follow_source,
+                        None if supplied is None else id(supplied),
+                    )
+        elif external_inputs:
+            for name, data in external_inputs.items():
+                bindings[name] = graph.add_node(
+                    f"live_input:{uuid.uuid4().hex}",
+                    "live_input",
+                    cacheable=False,
+                    payload={"data": data},
+                )
+        else:
+            for name in sorted(
+                caller_names - _REPLAY_FRAMEWORK_IMPORTS.keys() - {"load_script"}
+            ):
+                bindings[name] = graph.add_node(
+                    _canonical_key("caller_input", {"name": name}),
+                    "caller_input",
+                    cacheable=False,
+                    payload={"name": name},
+                )
+
+        active_name = typing.cast("str", parsed.active_name)
+        script_current_key: str | None = None
+        current_name: str | None = None
+        pending_codes: list[str | Application] = []
+        pending_code_hoist_imports: list[bool] = []
+        pending_code_external_names: list[tuple[str, ...]] = []
+        pending_code_implicit_imports: list[bool] = []
+        # Only authored Python has a location in the document's code inventory.
+        pending_document_codes: list[str | None] = []
+
+        def pending_python() -> list[str]:
+            return [code for code in pending_document_codes if code is not None]
+
+        def relay_key(source_key: str) -> str:
+            return graph.add_node(
+                _canonical_key("relay", {"parent": source_key}),
+                "relay",
+                parents=(source_key,),
+            )
+
+        def bind_name(name: str, key: str, *, alias: str | None = None) -> None:
+            bindings[name] = key
+            if alias is None:
+                identities.pop(name, None)
+            else:
+                identities[name] = identities.setdefault(alias, object())
+
+        def ensure_script_current_key() -> str:
+            nonlocal current_name, script_current_key
+            flush_script()
+            if script_current_key is None:
+                names = (current_name or active_name, active_name, "derived")
+                matches = {bindings[name] for name in names if name in bindings}
+                if len(matches) != 1:
+                    raise ReplayGraphError("Script provenance has no replay code")
+                script_current_key = relay_key(matches.pop())
+                current_name = names[0]
+            return script_current_key
+
+        continuations = _python_continuations(parsed.steps)
+
+        def apply_seed_alias(code: str) -> bool:
+            nonlocal current_name, script_current_key
+            # A view between Python statements can still alias its input.
+            if 0 in continuations and _can_interleave(parsed.steps[0]):
+                return False
+            assignment = _simple_name_assignment(code)
+            if assignment is None:
+                return False
+            target_name, source_name = assignment
+            if target_name not in {active_name, "derived"}:
+                return False
+            source_key = bindings.get(source_name)
+            if source_key is None:
+                return False
+            script_current_key = relay_key(source_key)
+            current_name = target_name
+            bind_name(target_name, script_current_key, alias=source_name)
+            return True
+
+        def flush_script() -> None:
+            nonlocal current_name, pending_code_hoist_imports
+            nonlocal pending_code_external_names, pending_code_implicit_imports
+            nonlocal pending_codes, pending_document_codes, script_current_key
+            if not pending_codes:
+                return
+            statements = pending_python()
+            output_name = _script_codes_output_name(
+                statements,
+                active_name=active_name,
+                current_name=current_name,
+            )
+            if output_name is None:  # pragma: no cover - rejected by validation.
+                raise ReplayGraphError("Script provenance has no replay code")
+            if len(statements) == len(pending_codes) > 1:
+                seed_assignment = _simple_name_assignment(statements[0])
+                if seed_assignment is not None:
+                    seed_name, _source_name = seed_assignment
+                    if seed_name != output_name and not _name_binding_is_needed(
+                        statements[1:], seed_name, code_analyzer=code_analyzer
+                    ):
+                        del statements[0]
+                        del pending_codes[0]
+                        del pending_code_external_names[0]
+                        del pending_code_implicit_imports[0]
+                        del pending_code_hoist_imports[0]
+                        del pending_document_codes[0]
+            owners: dict[object, str] = {}
+            shared_inputs: dict[str, str] = {}
+            for name in bindings:
+                if name in identities:
+                    owner = owners.setdefault(identities[name], name)
+                    if owner != name:
+                        shared_inputs[name] = owner
+            payload: dict[str, typing.Any] = {
+                "active_name": output_name,
+                "bindings": tuple(bindings.items()),
+                "shared_inputs": shared_inputs,
+                "codes": tuple(
+                    code
+                    if isinstance(code, str)
+                    else (code.operands[0][1], code.operation.model_dump(mode="json"))
+                    for code in pending_codes
+                ),
+                "external_names": tuple(pending_code_external_names),
+                "uses_implicit_framework_imports": tuple(pending_code_implicit_imports),
+                "document_codes": tuple(pending_document_codes),
+                "hoist_imports": tuple(pending_code_hoist_imports),
+            }
+            key = _canonical_key("script", payload)
+            payload["codes"] = tuple(pending_codes)
+            payload["receiver"] = current_name
+            if script_current_key is None and parsed.file_load_source is not None:
+                # An older file seed can contain only Python. Reload must still
+                # require the recorded file and a structured loader call.
+                payload["load_source"] = parsed.file_load_source
+            script_current_key = graph.add_node(
+                key,
+                "script",
+                parents=tuple(bindings.values()),
+                cacheable=False,
+                payload=payload,
+            )
+            current_name = output_name
+            bind_name(output_name, script_current_key)
+            if display and _is_semantic_replay_name(output_name):
+                graph.add_alias(output_name, script_current_key)
+            pending_codes = []
+            pending_code_external_names = []
+            pending_code_implicit_imports = []
+            pending_code_hoist_imports = []
+            pending_document_codes = []
+
+        def apply_context_binding(names: Sequence[str]) -> None:
+            current_key = ensure_script_current_key()
+            if display:
+                for name in (current_name, active_name):
+                    if name is not None:
+                        graph.add_alias(name, current_key)
+            for name in names:
+                bind_name(name, current_key, alias=current_name)
+
+        if parsed.file_load_source is not None and _is_extension_loader_source(
+            parsed.file_load_source
+        ):
+            script_current_key = _add_file_load_node(
+                graph,
+                parsed.file_load_source,
+                setup_code=None,
+                load_code=None,
+                active_name=active_name,
+            )
+            current_name = active_name
+            bind_name(active_name, script_current_key)
+        elif parsed.primary_input is not None:
+            primary_key = bindings.get(parsed.primary_input)
+            if primary_key is None:  # pragma: no cover - model validation guard.
+                raise ReplayGraphError("Primary replay input is unavailable")
+            script_current_key = relay_key(primary_key)
+            current_name = parsed.primary_input
+            bindings[current_name] = script_current_key
+        elif parsed.seed_code:
+            seed_code = parsed.seed_code
+            graph.source_module_futures.append(
+                _module_future_imports(seed_code, code_analyzer=code_analyzer)
+            )
+            seed_file_load_parts = None
+            if parsed.file_load_source is not None:
+                seed_file_load_parts = _script_seed_file_load_parts(
+                    seed_code,
+                    active_name=active_name,
+                    load_source=parsed.file_load_source,
+                )
+            if seed_file_load_parts is None:
+                if not apply_seed_alias(seed_code):
+                    pending_codes.append(seed_code)
+                    pending_code_external_names.append(tuple(sorted(seed_caller_names)))
+                    pending_code_implicit_imports.append(False)
+                    pending_code_hoist_imports.append(False)
+                    pending_document_codes.append(parsed.seed_code)
+            else:
+                seed_setup_code, seed_load_code, seed_output_name = seed_file_load_parts
+                script_current_key = _add_file_load_node(
+                    graph,
+                    parsed.file_load_source,
+                    setup_code=seed_setup_code,
+                    load_code=seed_load_code,
+                    active_name=seed_output_name,
+                )
+                current_name = seed_output_name
+                bind_name(seed_output_name, script_current_key)
+        legacy_context_keys: dict[int, str] = {}
+        previous_input_policy: str | None = None
+        for index, step in enumerate(parsed.steps):
+            operation = step.operation
+            if step.context_names:
+                apply_context_binding(step.context_names)
+            # Hiding a view must not merge private Python scopes across it.
+            if pending_codes and index not in continuations:
+                flush_script()
+            if display and operation.derivation_entry().code in _EMPTY_SELECTIONS:
+                previous_input_policy = step.input_policy
+                continue
+            if getattr(operation, "op", None) == "script_code":
+                script_operation = typing.cast("ScriptCodeOperation", operation)
+                operation_code = typing.cast("str", script_operation.code)
+                pending_codes.append(operation_code)
+                accesses, _rebindings = _code_name_accesses(operation_code)
+                external_names = caller_names & accesses
+                if script_operation.uses_implicit_framework_imports:
+                    external_names -= _REPLAY_FRAMEWORK_IMPORTS.keys()
+                pending_code_external_names.append(tuple(sorted(external_names)))
+                pending_code_implicit_imports.append(
+                    script_operation.uses_implicit_framework_imports
+                )
+                pending_code_hoist_imports.append(
+                    bool(getattr(script_operation, "hoist_imports", False))
+                )
+                pending_document_codes.append(operation_code)
+                previous_input_policy = None
+                continue
+
+            if display and getattr(operation, "op", None) == "source_view":
+                # Keep the final output name when hiding a whole-array view.
+                if index == len(parsed.steps) - 1:
+                    ensure_script_current_key()
+                    current_name = active_name
+                previous_input_policy = step.input_policy
+                continue
+
+            if pending_codes:
+                pending_output_name = _script_codes_output_name(
+                    pending_python(),
+                    active_name=active_name,
+                    current_name=current_name,
+                )
+                if pending_output_name is None:  # pragma: no cover - validation guard.
+                    raise ReplayGraphError("Script provenance has no replay code")
+                if pending_output_name not in _REPLAY_FRAMEWORK_IMPORTS:
+                    if structured_file_replay and not display:
+                        block: str | Application = Application.from_inputs(
+                            operation, (("data", pending_output_name),)
+                        )
+                    else:
+                        block = _operation_replay_code(
+                            operation,
+                            active_name=pending_output_name,
+                            context_name=pending_output_name,
+                            parent_name=pending_output_name,
+                            reserved_names=graph.reserved_names,
+                        )
+                    pending_codes.append(block)
+                    pending_code_external_names.append(())
+                    pending_code_implicit_imports.append(True)
+                    pending_code_hoist_imports.append(False)
+                    pending_document_codes.append(None)
+                    continue
+
+            current_key = ensure_script_current_key()
+            final = index == len(parsed.steps) - 1
+            operation_name = operation.replay_step_output_name(final=final) or (
+                active_name if final else current_name or active_name
+            )
+            script_current_key = _compile_operation(
+                graph,
+                step,
+                current_key,
+                legacy_context_keys,
+                previous_input_policy,
+                receiver=current_name,
+                bindings=bindings,
+            )
+            previous_input_policy = step.input_policy
+            current_name = operation_name
+            bind_name(operation_name, script_current_key)
+
+        flush_script()
+        if script_current_key is None or current_name != active_name:
+            active_key = bindings.get(active_name)
+            if active_key is None:  # pragma: no cover - validation guard.
+                raise ReplayGraphError("Script provenance has no replay code")
+            script_current_key = relay_key(active_key)
+            current_name = active_name
+        if parsed.image_output:
+            script_current_key = graph.add_image(script_current_key)
+        if display:
+            graph.add_alias(active_name, script_current_key)
+        return script_current_key
+
+    raise ReplayGraphError(f"{parsed.kind!r} provenance is not self-contained")
+
+
+def compile_replay_graph(
+    spec: typing.Any,
+    *,
+    display: bool = False,
+    trusted_user_code: bool = False,
+    structured_file_replay: bool = False,
+    external_inputs: Mapping[str, xr.DataArray] | None = None,
+    live_input_resolver: LiveInputResolver | None = None,
+    allow_unresolved_inputs: bool = False,
+    input_store: ReplayStore | None = None,
+) -> ReplayGraph:
+    """Read notebook expressions for display, validation and code review."""
+    graph = ReplayGraph(display=display, trusted_user_code=trusted_user_code)
+    _read_program(
+        graph,
+        spec,
+        structured_file_replay=structured_file_replay,
+        external_inputs=external_inputs,
+        live_input_resolver=live_input_resolver,
+        allow_unresolved_inputs=allow_unresolved_inputs,
+        input_store=input_store,
+    )
+    return graph
+
+
+def _read_program(
+    graph: _ProgramBuilder,
+    spec: typing.Any,
+    *,
+    structured_file_replay: bool = False,
+    external_inputs: Mapping[str, xr.DataArray] | None = None,
+    live_input_resolver: LiveInputResolver | None = None,
+    allow_unresolved_inputs: bool = False,
+    input_store: ReplayStore | None = None,
+) -> None:
+    parsed = parse_tool_provenance_spec(spec)
+    if parsed is None:
+        raise ReplayGraphError("Expected provenance spec")
+    replay_inputs = _ReplayInputs(input_store)
+    resolve_live = (
+        None
+        if live_input_resolver is None
+        else _memoized_by_identity(live_input_resolver)
+    )
+    reserved_names = _reserved_names_from_spec(
+        parsed,
+        replay_inputs,
+        external_input_names=set(external_inputs or ()),
+        live_input_resolver=resolve_live,
+    )
+    if external_inputs:
+        reserved_names.update(external_inputs)
+    graph._reserved_names.update(reserved_names)
+    graph.output_key = _compile_spec(
+        graph,
+        parsed,
+        display=graph.display,
+        trusted_user_code=graph.trusted_user_code,
+        structured_file_replay=structured_file_replay,
+        external_inputs=external_inputs,
+        live_input_resolver=resolve_live,
+        allow_unresolved_inputs=allow_unresolved_inputs,
+        replay_inputs=replay_inputs,
+    )
+
+
+def _emitted_node_key(
+    graph: ReplayGraph,
+    node_by_key: Mapping[str, ReplayNode],
+    key: str,
+) -> str:
+    """Return the node that owns the emitted value for ``key``."""
+    node = node_by_key[key]
+    while node.kind in {"relay", "source_view"}:
+        key = node.parents[0]
+        node = node_by_key[key]
+    return key
+
+
+def _dotted_import_root_bindings(code: str) -> set[str]:
+    """Return module-scope roots bound by unaliased dotted imports."""
+    try:
+        module = ast.parse(code, mode="exec")
+    except SyntaxError:
+        return set()
+
+    roots: set[str] = set()
+
+    class ImportVisitor(ast.NodeVisitor):
+        def visit_Import(self, node: ast.Import) -> None:
+            roots.update(
+                alias.name.partition(".")[0]
+                for alias in node.names
+                if alias.asname is None and "." in alias.name
+            )
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            return
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            return
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            return
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            return
+
+    ImportVisitor().visit(module)
+    return roots
+
+
+def _node_names(
+    graph: ReplayGraph,
+    *,
+    shared: set[str],
+    output_name: str | None = None,
+    input_name_overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    input_name_overrides = dict(input_name_overrides or {})
+    node_by_key = {node.key: node for node in graph.nodes}
+
+    def emitted_key(key: str) -> str:
+        return _emitted_node_key(graph, node_by_key, key)
+
+    preferred_names: dict[str, str] = {}
+    for node in graph.nodes:
+        if node.kind == "caller_input":
+            preferred_names[node.key] = input_name_overrides.get(
+                node.key, typing.cast("str", node.payload["name"])
+            )
+    external_names: set[str] = {
+        *_REPLAY_PROTECTED_NAMES,
+        *(
+            preferred_names[node.key]
+            for node in graph.nodes
+            if node.kind == "caller_input"
+        ),
+    }
+    for node in graph.nodes:
+        if node.kind != "external_input":
+            continue
+        override = input_name_overrides.get(node.key)
+        if override is not None:
+            preferred_names[node.key] = override
+            external_names.add(override)
+            continue
+        base_name = typing.cast("str", node.payload["name"])
+        external_name = base_name
+        suffix = 2
+        while external_name in external_names:
+            external_name = f"{base_name}_{suffix}"
+            suffix += 1
+        preferred_names[node.key] = external_name
+        external_names.add(external_name)
+    for public_name, key in graph.aliases:
+        owner = emitted_key(key)
+        if owner in shared and node_by_key[owner].kind == "file_load":
+            continue
+        preferred_names.setdefault(owner, public_name)
+    for node in graph.nodes:
+        if node.kind != "operation":
+            continue
+        preferred_output_name = node.payload["operation"].replay_step_output_name(
+            final=node.key == graph.output_key
+        )
+        if preferred_output_name is not None:
+            preferred_names[node.key] = preferred_output_name
+    if output_name is not None:
+        if graph.output_key is None:
+            raise ReplayGraphError("Replay graph has no output")
+        preferred_names[emitted_key(graph.output_key)] = output_name
+
+    reserved_names = graph.reserved_names
+    reserved_names.update(input_name_overrides.values())
+    uses_extension_scripts = any(
+        _is_extension_loader_node(node)
+        or (
+            node.kind == "operation"
+            and getattr(node.payload.get("operation"), "op", None)
+            == "extension_routine"
+        )
+        for node in graph.nodes
+    )
+    if uses_extension_scripts:
+        reserved_names.add("load_script")
+    dotted_import_roots: set[str] = set()
+    if graph.display:
+        for node in graph.nodes:
+            code_fragments = [
+                value
+                for field in ("code", "load_code")
+                if isinstance((value := node.payload.get(field)), str)
+                and not (_is_extension_loader_node(node) and field == "load_code")
+            ]
+            code_fragments.extend(
+                code for code in node.payload.get("codes", ()) if isinstance(code, str)
+            )
+            operation_code = getattr(node.payload.get("operation"), "code", None)
+            if isinstance(operation_code, str):
+                code_fragments.append(operation_code)
+            for code in code_fragments:
+                accesses, rebindings = _code_name_accesses(code)
+                reserved_names.update(accesses)
+                reserved_names.update(rebindings)
+                dotted_import_roots.update(_dotted_import_root_bindings(code))
+    for node in graph.nodes:
+        if node.kind != "operation" or not node.parents:
+            continue
+        preferred_input_name = node.payload["operation"].preferred_replay_input_name()
+        parent_key = emitted_key(node.parents[0])
+        if (
+            preferred_input_name is not None
+            and preferred_input_name not in reserved_names
+            and preferred_input_name not in preferred_names.values()
+        ):
+            preferred_names.setdefault(parent_key, preferred_input_name)
+
+    names: dict[str, str] = {}
+    used = reserved_names
+    counter = 0
+
+    def next_temp() -> str:
+        nonlocal counter
+        while True:
+            name = f"{_REPLAY_TEMP_PREFIX}{counter}"
+            counter += 1
+            if name not in used:
+                used.add(name)
+                return name
+
+    for node in graph.nodes:
+        if node.kind == "setup" or node.kind in {"relay", "source_view"}:
+            continue
+        preferred_name = preferred_names.get(node.key)
+        if (
+            preferred_name is not None
+            and preferred_name not in names.values()
+            and preferred_name not in dotted_import_roots
+            and preferred_name not in _REPLAY_FRAMEWORK_IMPORTS
+            and not (uses_extension_scripts and preferred_name == "load_script")
+        ):
+            names[node.key] = preferred_name
+            used.add(preferred_name)
+        else:
+            names[node.key] = next_temp()
+
+    for key, requested_name in input_name_overrides.items():
+        if names.get(key) != requested_name:
+            raise ReplayGraphError(
+                f"Replay input cannot use the requested name {requested_name!r}"
+            )
+
+    for node in graph.nodes:
+        if node.kind != "operation" or not node.parents:
+            continue
+        if not getattr(node.payload["operation"], "statement_mutates_input", False):
+            continue
+        parent_key = emitted_key(node.parents[0])
+        if parent_key not in shared:
+            names[node.key] = names[parent_key]
+
+    for node in graph.nodes:
+        if node.kind in {"relay", "source_view"}:
+            names[node.key] = names[emitted_key(node.key)]
+    return names
+
+
+def _semantic_emitted_step_count(graph: ReplayGraph) -> int:
+    """Count user-visible producers before display-code simplification."""
+    count = 0
+    for node in graph.nodes:
+        if node.kind in {"file_load", "operation"}:
+            count += 1
+        elif node.kind == "script":
+            count += len(typing.cast("tuple[str, ...]", node.payload["codes"]))
+    return count
+
+
+def _receiver_root_name(node: ast.AST) -> str | None:
+    while isinstance(node, ast.Attribute | ast.Subscript | ast.Call):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _updated_inputs(
+    statements: Iterable[ast.stmt], inputs: Mapping[str, str]
+) -> set[str]:
+    """Find operands that an explicit write can reach through a local view."""
+    aliases = {name: {owner} for name, owner in inputs.items()}
+
+    def sources(value: ast.AST) -> set[str]:
+        match value:
+            case ast.Name():
+                return aliases.get(value.id, set())
+            case ast.Attribute() | ast.Subscript() | ast.Starred() | ast.NamedExpr():
+                return sources(value.value)
+            case ast.Tuple() | ast.List():
+                return set().union(*map(sources, value.elts))
+            case ast.Dict():
+                return set().union(*map(sources, value.values))
+            case ast.IfExp():
+                return sources(value.body) | sources(value.orelse)
+            case ast.Call(
+                func=ast.Attribute(attr="copy"),
+                args=[],
+                keywords=[] | [ast.keyword(arg="deep", value=ast.Constant(value=True))],
+            ):
+                return set()  # An explicit deep copy ends a chain of views.
+            case ast.Call():
+                # A method can return a view of its receiver. A function
+                # such as np.asarray can return a view of an argument.
+                return sources(value.func) or set().union(
+                    *map(sources, value.args),
+                    *(sources(arg.value) for arg in value.keywords),
+                )
+        return set()
+
+    def bindings(target: ast.expr, value: ast.expr) -> dict[str, set[str]]:
+        if isinstance(target, ast.Starred):
+            target = target.value
+        if isinstance(target, ast.Name):
+            return {target.id: sources(value)}
+        if isinstance(target, ast.Tuple | ast.List):
+            if isinstance(value, ast.Tuple | ast.List) and len(target.elts) == len(
+                value.elts
+            ):
+                return {
+                    name: owners
+                    for lhs, rhs in zip(target.elts, value.elts, strict=True)
+                    for name, owners in bindings(lhs, rhs).items()
+                }
+            return dict.fromkeys(
+                (
+                    item.id
+                    for item in ast.walk(target)
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)
+                ),
+                sources(value),
+            )
+        return {}
+
+    def walk(node: ast.AST) -> Iterable[ast.AST]:
+        # Visit nested assignments before a later write in the enclosing block.
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            return
+        yield node
+        for child in ast.iter_child_nodes(node):
+            yield from walk(child)
+
+    updated: set[str] = set()
+    for statement in statements:
+        # An out= argument still refers to the value before the assignment.
+        assigned: dict[str, set[str]] = {}
+        for node in walk(statement):
+            match node:
+                case ast.Assign(targets=targets, value=value):
+                    pass
+                case (
+                    ast.AnnAssign(target=lhs, value=ast.expr() as value)
+                    | ast.NamedExpr(target=lhs, value=value)
+                    | ast.For(target=lhs, iter=value)
+                ):
+                    targets = [lhs]
+                case (
+                    ast.AugAssign(target=target) | ast.keyword(arg="out", value=target)
+                ):
+                    updated.update(sources(target))
+                    continue
+                case ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="np" | "numpy"), attr=name),
+                    args=args,
+                ) if args:
+                    if name in {"copyto", "put", "putmask", "place", "fill_diagonal"}:
+                        updated.update(sources(args[0]))
+                    elif isinstance(ufunc := vars(np).get(name), np.ufunc):
+                        # NumPy also accepts positional output arrays.
+                        for output in args[ufunc.nin :]:
+                            updated.update(sources(output))
+                    continue
+                case ast.Call(
+                    func=ast.Attribute(
+                        value=receiver, attr="fill" | "put" | "sort" | "partition"
+                    )
+                ):
+                    updated.update(sources(receiver))
+                    continue
+                case (
+                    ast.Attribute(ctx=ast.Store() | ast.Del())
+                    | ast.Subscript(ctx=ast.Store() | ast.Del())
+                ):
+                    updated.update(sources(node))
+                    continue
+                case _:
+                    continue
+            for target in targets:
+                for name, owners in bindings(target, value).items():
+                    # A loop or conditional can also leave the old value in place.
+                    if node is statement and not isinstance(node, ast.For):
+                        assigned[name] = owners
+                    else:
+                        aliases[name] = owners | aliases.get(name, set())
+        aliases.update(assigned)
+    return updated
+
+
+def _cleanup_emitted_replay_code(
+    code: str,
+    *,
+    protected_names: set[str],
+    output_names: set[str],
+    code_analyzer: _CodeAnalyzer,
+) -> str:
+    """Fold one-use assignments without removing public results or deferred reads."""
+    code = _remove_noop_assignments(code)
+    analysis = _parse_replay_code(code, analyzer=code_analyzer)
+    if analysis.opaque:
+        return code
+    # Replace names on a private tree, leaving the cached analysis intact.
+    module = ast.parse(code, mode="exec")
+    changed = False
+
+    while True:
+        for idx, stmt in enumerate(module.body[:-1]):
+            if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+                continue
+            target = stmt.targets[0]
+            if not isinstance(target, ast.Name) or target.id in protected_names:
+                continue
+            end = idx + 1
+            if isinstance(stmt.value, ast.Name):
+                # Inspecting an input between assignments needs no local alias.
+                while end < len(module.body) and isinstance(module.body[end], ast.Expr):
+                    end += 1
+            if end == len(module.body):
+                continue
+            next_stmt = module.body[end]
+            if not isinstance(next_stmt, ast.Assign):
+                continue
+            # A seed can be folded into the expression that replaces it.
+            # An item assignment still needs the original public binding.
+            if target.id in output_names and not any(
+                isinstance(lhs, ast.Name) and lhs.id == target.id
+                for lhs in next_stmt.targets
+            ):
+                continue
+            value = next_stmt.value
+            loads = _statement_load_count(next_stmt, target.id)
+            if not loads:
+                continue
+            if isinstance(stmt.value, ast.Name):
+                # A simple alias may be read more than once in the expression.
+                if any(
+                    isinstance(n, ast.Lambda | ast.comprehension | ast.NamedExpr)
+                    for use in module.body[idx + 1 : end + 1]
+                    for n in ast.walk(use)
+                ):
+                    continue
+            elif loads != 1:
+                continue
+            elif not _expression_starts_with_name(value, target.id):
+                # Fold generated arithmetic like (rc - lc) / (rc + lc).
+                # Leave calls and indexing in their original order.
+                match stmt.value, value:
+                    case (
+                        ast.BinOp(left=ast.Name(), right=ast.Name()),
+                        ast.BinOp(left=ast.Name(), right=ast.Name(id=right)),
+                    ) if right == target.id and target.id.startswith(
+                        _REPLAY_TEMP_PREFIX
+                    ):
+                        pass
+                    case _:
+                        continue
+            if any(
+                _statement_load_count(later_stmt, target.id) > 0
+                for later_stmt in module.body[end + 1 :]
+            ):
+                continue
+
+            # Only a del statement can require a binding without loading it.
+            if target.id in analysis.deletions and target.id in _incoming_binding_names(
+                module.body[idx + 1 :]
+            ):
+                continue
+            replace = _ScopedNameReplacer(target.id, stmt.value)
+            for use in module.body[idx + 1 : end + 1]:
+                replace.visit(use)
+            del module.body[idx]
+            changed = True
+            break
+        else:
+            break
+
+    if not changed:
+        return code
+    return _remove_noop_assignments(ast.unparse(ast.fix_missing_locations(module)))
+
+
+def _remove_noop_assignments(code: str) -> str:
+    module = ast.parse(code, mode="exec")
+    original_count = len(module.body)
+    module.body = [
+        stmt
+        for stmt in module.body
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Name)
+            and stmt.targets[0].id == stmt.value.id
+        )
+    ]
+    if len(module.body) == original_count:
+        return code
+    return ast.unparse(ast.fix_missing_locations(module))
+
+
+def _standalone_statement_span(
+    code: str, statement: ast.stmt
+) -> tuple[int, int] | None:
+    """Return the byte span of a statement that occupies complete source lines."""
+    encoded = code.encode()
+    line_starts = [0]
+    for line in encoded.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    start = line_starts[statement.lineno - 1] + statement.col_offset
+    end = line_starts[typing.cast("int", statement.end_lineno) - 1] + typing.cast(
+        "int", statement.end_col_offset
+    )
+    line_start = line_starts[statement.lineno - 1]
+    line_end = line_starts[typing.cast("int", statement.end_lineno)]
+    if encoded[line_start:start].strip() or encoded[end:line_end].strip():
+        return None
+    return line_start, line_end
+
+
+def _replace_ast_names(
+    code: str,
+    module: ast.Module,
+    replacements: Mapping[str, str],
+) -> str:
+    """Replace parsed name nodes without changing unrelated source formatting."""
+    encoded = code.encode()
+    source_lines = code.splitlines(keepends=True)
+    line_starts = [0]
+    for line in encoded.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    spans = [
+        (
+            line_starts[node.lineno - 1] + node.col_offset,
+            line_starts[typing.cast("int", node.end_lineno) - 1]
+            + typing.cast("int", node.end_col_offset),
+            replacements[node.id].encode(),
+        )
+        for node in ast.walk(module)
+        if isinstance(node, ast.Name) and node.id in replacements
+    ]
+    tokens = iter(tokenize.generate_tokens(io.StringIO(code).readline))
+    for token in tokens:
+        if token.type != tokenize.NAME or token.string not in {"class", "def"}:
+            continue
+        for name_token in tokens:
+            if name_token.type != tokenize.NAME:
+                continue
+            replacement = replacements.get(name_token.string)
+            if replacement is not None:
+                line = source_lines[name_token.start[0] - 1]
+                name_start = line_starts[name_token.start[0] - 1] + len(
+                    line[: name_token.start[1]].encode()
+                )
+                spans.append(
+                    (
+                        name_start,
+                        name_start + len(name_token.string.encode()),
+                        replacement.encode(),
+                    )
+                )
+            break
+    for statement in ast.walk(module):
+        if not isinstance(statement, ast.Import | ast.ImportFrom):
+            continue
+        for alias in statement.names:
+            if alias.name == "*":
+                continue
+            bound_name = alias.asname or (
+                alias.name.partition(".")[0]
+                if isinstance(statement, ast.Import)
+                else alias.name
+            )
+            replacement = replacements.get(bound_name)
+            if replacement is None:
+                continue
+            alias_end = line_starts[
+                typing.cast("int", alias.end_lineno) - 1
+            ] + typing.cast("int", alias.end_col_offset)
+            if alias.asname is not None:
+                spans.append(
+                    (
+                        alias_end - len(alias.asname.encode()),
+                        alias_end,
+                        replacement.encode(),
+                    )
+                )
+            elif not isinstance(statement, ast.Import) or "." not in alias.name:
+                spans.append((alias_end, alias_end, f" as {replacement}".encode()))
+    for start, end, replacement in sorted(spans, reverse=True):
+        encoded = encoded[:start] + replacement + encoded[end:]
+    return encoded.decode()
+
+
+def _replace_script_output_identifiers(
+    codes: Sequence[str],
+    *,
+    previous_name: str,
+    output_name: str,
+) -> list[str]:
+    """Rename one script output without changing earlier uses of the same name."""
+    if previous_name == output_name:
+        return list(codes)
+
+    renamed: list[str] = []
+    output_bound = False
+    for code in codes:
+        if output_bound:
+            renamed.append(
+                _replace_code_identifiers(code, {previous_name: output_name})
+            )
+            continue
+
+        module = ast.parse(code, mode="exec")
+
+        def is_simple_output_binding(statement: ast.stmt) -> bool:
+            return (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+                and statement.targets[0].id == previous_name
+            ) or (
+                isinstance(statement, ast.AnnAssign)
+                and isinstance(statement.target, ast.Name)
+                and statement.target.id == previous_name
+            )
+
+        def binds_only_unaliased_dotted_import(statement: ast.stmt) -> bool:
+            if not isinstance(statement, ast.Import):
+                return False
+            matching = [
+                alias
+                for alias in statement.names
+                if alias.asname is None
+                and "." in alias.name
+                and alias.name.partition(".")[0] == previous_name
+            ]
+            return (
+                bool(matching)
+                and previous_name in _statement_scope_names(statement).stores
+            )
+
+        simple_binding_index = next(
+            (
+                index
+                for index, statement in enumerate(module.body)
+                if is_simple_output_binding(statement)
+            ),
+            None,
+        )
+        binding_statement = (
+            module.body[simple_binding_index]
+            if simple_binding_index is not None
+            else None
+        )
+        if simple_binding_index is not None:
+            earlier_binding = next(
+                (
+                    statement
+                    for statement in module.body[:simple_binding_index]
+                    if previous_name in _statement_scope_names(statement).stores
+                    and not binds_only_unaliased_dotted_import(statement)
+                ),
+                None,
+            )
+            if earlier_binding is not None:
+                binding_statement = earlier_binding
+        if binding_statement is None:
+            binding_statement = next(
+                (
+                    statement
+                    for statement in module.body
+                    if previous_name in _statement_scope_names(statement).stores
+                ),
+                None,
+            )
+        if binding_statement is None:
+            renamed.append(code)
+            continue
+
+        output_bound = True
+        target: ast.Name | None = None
+        if (
+            isinstance(binding_statement, ast.Assign)
+            and len(binding_statement.targets) == 1
+            and isinstance(binding_statement.targets[0], ast.Name)
+            and binding_statement.targets[0].id == previous_name
+        ):
+            target = binding_statement.targets[0]
+        elif (
+            isinstance(binding_statement, ast.AnnAssign)
+            and isinstance(binding_statement.target, ast.Name)
+            and binding_statement.target.id == previous_name
+        ):
+            target = binding_statement.target
+
+        statement_span = _standalone_statement_span(code, binding_statement)
+        if target is None or statement_span is None:
+            statement_start = statement_span[0] if statement_span is not None else 0
+            encoded = code.encode()
+            renamed.append(
+                encoded[:statement_start].decode()
+                + _replace_code_identifiers(
+                    encoded[statement_start:].decode(),
+                    {previous_name: output_name},
+                )
+            )
+            continue
+
+        encoded = code.encode()
+        line_starts = [0]
+        for line in encoded.splitlines(keepends=True):
+            line_starts.append(line_starts[-1] + len(line))
+        target_start = line_starts[target.lineno - 1] + target.col_offset
+        target_end = line_starts[
+            typing.cast("int", target.end_lineno) - 1
+        ] + typing.cast("int", target.end_col_offset)
+        statement_start, statement_end = statement_span
+        statement = encoded[statement_start:statement_end]
+        relative_start = target_start - statement_start
+        relative_end = target_end - statement_start
+        renamed_statement = (
+            statement[:relative_start] + output_name.encode() + statement[relative_end:]
+        ).decode()
+        renamed_tail = _replace_code_identifiers(
+            encoded[statement_end:].decode(), {previous_name: output_name}
+        )
+        renamed.append(
+            encoded[:statement_start].decode() + renamed_statement + renamed_tail
+        )
+    return renamed
+
+
+def _format_long_call_assignments(code: str, *, line_length: int = 88) -> str:
+    """Wrap top-level call assignments made too long by semantic renaming."""
+    module = ast.parse(code, mode="exec")
+    encoded = code.encode()
+    replacements: list[tuple[int, int, bytes]] = []
+    for statement in module.body:
+        if (
+            not isinstance(statement, ast.Assign)
+            or len(statement.targets) != 1
+            or not isinstance(statement.targets[0], ast.Name)
+            or not isinstance(statement.value, ast.Call)
+        ):
+            continue
+        statement_code = typing.cast("str", ast.get_source_segment(code, statement))
+        expression_code = typing.cast(
+            "str", ast.get_source_segment(code, statement.value)
+        )
+        span = _standalone_statement_span(code, statement)
+        if span is None or max(map(len, statement_code.splitlines())) <= line_length:
+            continue
+        formatted = _assignment_code(
+            statement.targets[0].id,
+            expression_code,
+            line_length=line_length,
+        )
+        start, end = span
+        suffix = b"\n" if encoded[start:end].endswith(b"\n") else b""
+        replacements.append((start, end, formatted.encode() + suffix))
+    for start, end, replacement in reversed(replacements):
+        encoded = encoded[:start] + replacement + encoded[end:]
+    return encoded.decode()
+
+
+def _code_has_scoped_definition(code: str) -> bool:
+    module = ast.parse(code, mode="exec")
+    return any(
+        isinstance(
+            node, (ast.AsyncFunctionDef, ast.ClassDef, ast.FunctionDef, ast.Lambda)
+        )
+        for node in ast.walk(module)
+    )
+
+
+def _is_receiver_assignment_chain(codes: Sequence[str], active_name: str) -> bool:
+    """Return whether code chunks are a side-effect-free receiver transform chain."""
+    if len(codes) < 2:
+        return False
+    for index, code in enumerate(codes):
+        module = ast.parse(code, mode="exec")
+        if len(module.body) != 1 or not isinstance(module.body[0], ast.Assign):
+            return False
+        statement = module.body[0]
+        if (
+            len(statement.targets) != 1
+            or not isinstance(statement.targets[0], ast.Name)
+            or statement.targets[0].id != active_name
+        ):
+            return False
+        if index and (
+            _receiver_root_name(statement.value) != active_name
+            or _statement_load_count(statement, active_name) != 1
+        ):
+            return False
+    return True
+
+
+def _leading_top_level_imports(code: str) -> tuple[list[tuple[str, str]], str]:
+    module = ast.parse(code, mode="exec")
+
+    lines = code.splitlines()
+    imports: list[tuple[str, str]] = []
+    removed_lines: set[int] = set()
+    for statement in module.body:
+        if not isinstance(statement, ast.Import | ast.ImportFrom):
+            break
+        start_index = statement.lineno - 1
+        end_index = typing.cast("int", statement.end_lineno) - 1
+        if (
+            lines[start_index][: statement.col_offset].strip()
+            or lines[end_index][typing.cast("int", statement.end_col_offset) :].strip()
+        ):
+            break
+        source = "\n".join(lines[start_index : end_index + 1]).strip()
+        imports.append((ast.unparse(statement), source))
+        removed_lines.update(range(start_index, end_index + 1))
+
+    if not imports:
+        return [], code
+    body = "\n".join(
+        line for index, line in enumerate(lines) if index not in removed_lines
+    ).strip("\n")
+    return imports, body
+
+
+def _split_module_prologue(code: str) -> tuple[str, str]:
+    """Split off a leading module docstring and its future imports.
+
+    Generated support definitions must follow both constructs: moving a definition
+    ahead of the docstring changes ``__doc__``, while moving it ahead of a future
+    import makes otherwise valid replay code fail to compile.
+    """
+    module = ast.parse(code, mode="exec")
+    if not module.body:
+        return "", code
+
+    statement_index = 0
+    prologue_end: ast.stmt | None = None
+    first_statement = module.body[0]
+    if (
+        isinstance(first_statement, ast.Expr)
+        and isinstance(first_statement.value, ast.Constant)
+        and isinstance(first_statement.value.value, str)
+    ):
+        prologue_end = first_statement
+        statement_index = 1
+
+    while statement_index < len(module.body):
+        statement = module.body[statement_index]
+        if not (
+            isinstance(statement, ast.ImportFrom) and statement.module == "__future__"
+        ):
+            break
+        prologue_end = statement
+        statement_index += 1
+
+    if prologue_end is None:
+        return "", code
+
+    encoded = code.encode()
+    line_starts = [0]
+    for line in encoded.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    split_at = line_starts[
+        typing.cast("int", prologue_end.end_lineno) - 1
+    ] + typing.cast("int", prologue_end.end_col_offset)
+
+    line_end = line_starts[typing.cast("int", prologue_end.end_lineno)]
+    line_suffix = encoded[split_at:line_end]
+    if not line_suffix.strip() or line_suffix.lstrip().startswith(b"#"):
+        split_at = line_end
+
+    prologue = encoded[:split_at].decode().strip("\n")
+    body = encoded[split_at:].decode().lstrip(" \t")
+    if body.startswith(";"):
+        body = body[1:].lstrip(" \t")
+    return prologue, body.strip("\n")
+
+
+def _partition_module_prologue(code: str) -> tuple[str | None, str, str]:
+    """Separate one chunk's docstring, future imports, and executable body.
+
+    Each replay chunk is valid as an independent module. The combined replay module
+    can keep only one module docstring, but every future import must precede generated
+    extension setup and support definitions.
+    """
+    prologue, body = _split_module_prologue(code)
+    if not prologue:
+        return None, "", code
+
+    module = ast.parse(prologue, mode="exec")
+    first_statement = module.body[0]
+    has_docstring = (
+        isinstance(first_statement, ast.Expr)
+        and isinstance(first_statement.value, ast.Constant)
+        and isinstance(first_statement.value.value, str)
+    )
+    first_future = next(
+        (
+            statement
+            for statement in module.body
+            if isinstance(statement, ast.ImportFrom)
+            and statement.module == "__future__"
+        ),
+        None,
+    )
+    if first_future is None:
+        return (prologue if has_docstring else None), "", body
+    if not has_docstring:
+        return None, prologue, body
+
+    encoded = prologue.encode()
+    line_starts = [0]
+    for line in encoded.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    future_start = line_starts[first_future.lineno - 1] + first_future.col_offset
+    prefix = encoded[:future_start].decode().rstrip("\n")
+    future_imports = encoded[future_start:].decode().strip("\n")
+    return prefix, future_imports, body
+
+
+def _import_binding_targets(code: str) -> dict[str, str] | None:
+    """Return names bound by one import and their canonical targets.
+
+    Star imports cannot be reasoned about locally, so callers must leave them in place.
+    """
+    statement = ast.parse(code, mode="exec").body[0]
+    if isinstance(statement, ast.Import):
+        targets: dict[str, str] = {}
+        for alias in statement.names:
+            if alias.asname is None:
+                name = alias.name.partition(".")[0]
+                target = f"module:{name}"
+            else:
+                name = alias.asname
+                target = f"module:{alias.name}"
+            if name in targets and targets[name] != target:
+                return None
+            targets[name] = target
+        return targets
+    statement = typing.cast("ast.ImportFrom", statement)
+    if statement.module == "__future__":
+        return {}
+    targets = {}
+    module = "." * statement.level + (statement.module or "")
+    for alias in statement.names:
+        if alias.name == "*":
+            return None
+        name = alias.asname or alias.name
+        target = f"from:{module}:{alias.name}"
+        if name in targets and targets[name] != target:
+            return None
+        targets[name] = target
+    return targets
+
+
+def _emission_chunk_names(code: str) -> _CurrentScopeNames:
+    """Return module-scope names with mutation roots treated as stores."""
+    module = ast.parse(code, mode="exec")
+
+    class EmissionScopeNames(_CurrentScopeNames):
+        def _visit_mutation(self, node: ast.Attribute | ast.Subscript) -> None:
+            root = node.value
+            while isinstance(root, ast.Attribute | ast.Subscript):
+                root = root.value
+            if isinstance(node.ctx, ast.Store | ast.Del) and isinstance(root, ast.Name):
+                self.stores.add(root.id)
+            self.generic_visit(node)
+
+        visit_Attribute = _visit_mutation
+        visit_Subscript = _visit_mutation
+
+        def visit_Import(self, node: ast.Import) -> None:
+            self._visit_import(node)
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            self._visit_import(node)
+
+        def _visit_import(self, node: ast.Import | ast.ImportFrom) -> None:
+            bindings = _import_binding_targets(ast.unparse(node))
+            if bindings is None:
+                self.stores.add("*")
+                return
+            for name, target in bindings.items():
+                if target not in _REPLAY_CANONICAL_IMPORT_TARGETS.get(name, ()):
+                    self.stores.add(name)
+
+    names = EmissionScopeNames()
+    names.visit(module)
+    for dependencies in _script_function_dependencies(code).values():
+        names.loads.update(dependencies)
+    return names
+
+
+def _code_name_accesses(
+    code: str, *, analysis: _CodeAnalysis | None = None
+) -> tuple[set[str], set[str]]:
+    """Return conservatively accessed and rebound names in a code chunk."""
+    try:
+        module = (
+            analysis.module if analysis is not None else ast.parse(code, mode="exec")
+        )
+    except SyntaxError:
+        # Invalid generated code is diagnosed by the normal replay-code path. Treat it
+        # as opaque so import grouping cannot make its behavior less predictable.
+        return {"*"}, {"*"}
+
+    accessed: set[str] = set()
+    rebound: set[str] = set()
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name):
+            accessed.add(node.id)
+            if isinstance(node.ctx, ast.Store | ast.Del):
+                rebound.add(node.id)
+        elif isinstance(node, ast.arg):
+            accessed.add(node.arg)
+            rebound.add(node.arg)
+        elif isinstance(node, ast.AsyncFunctionDef | ast.ClassDef | ast.FunctionDef):
+            accessed.add(node.name)
+            rebound.add(node.name)
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            bindings = _import_binding_targets(ast.unparse(node))
+            if bindings is None:
+                accessed.add("*")
+                rebound.add("*")
+            else:
+                accessed.update(bindings)
+                rebound.update(bindings)
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar):
+            if node.name is not None:
+                accessed.add(node.name)
+                rebound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+            accessed.add(node.rest)
+            rebound.add(node.rest)
+    return accessed, rebound
+
+
+def _is_future_import(code: str) -> bool:
+    statement = ast.parse(code, mode="exec").body[0]
+    return isinstance(statement, ast.ImportFrom) and statement.module == "__future__"
+
+
+def _group_framework_imports(chunks: Sequence[tuple[str, bool]]) -> str:
+    """Group canonical framework imports without changing Python name resolution.
+
+    Framework code producers should use one canonical import target for each alias. If
+    independently generated chunks violate that invariant, keep the imports beside the
+    code that uses them instead of silently changing the program by hoisting them.
+    """
+    parsed_chunks: list[tuple[str, bool, list[tuple[str, str]], str]] = []
+    targets_by_name: dict[str, set[str]] = {}
+    for code, group_imports in chunks:
+        observed_imports, observed_body = _leading_top_level_imports(code)
+        leading_imports = observed_imports if group_imports else []
+        import_body = observed_body if group_imports else code
+        parsed_chunks.append((code, group_imports, leading_imports, import_body))
+        for canonical, _source in observed_imports:
+            bindings = _import_binding_targets(canonical)
+            if bindings is None:
+                continue
+            for name, target in bindings.items():
+                targets_by_name.setdefault(name, set()).add(target)
+    conflicting_names = {
+        name for name, targets in targets_by_name.items() if len(targets) > 1
+    }
+
+    future_imports: list[str] = []
+    imports: list[str] = []
+    import_codes: set[str] = set()
+    hoisted_bindings: dict[str, str] = {}
+    seen_accesses: set[str] = set()
+    seen_rebindings: set[str] = set()
+    body: list[str] = []
+    for original_code, group_imports, leading_imports, import_body in parsed_chunks:
+        code = original_code
+        if group_imports and leading_imports:
+            regular_imports = [
+                item for item in leading_imports if not _is_future_import(item[0])
+            ]
+            future_items = [
+                item for item in leading_imports if _is_future_import(item[0])
+            ]
+            for canonical, source in future_items:
+                if canonical not in import_codes:
+                    import_codes.add(canonical)
+                    future_imports.append(source)
+
+            regular_bindings: dict[str, str] = {}
+            safe_to_hoist = True
+            for canonical, _source in regular_imports:
+                bindings = _import_binding_targets(canonical)
+                if bindings is None:
+                    safe_to_hoist = False
+                    break
+                for name, target in bindings.items():
+                    existing_target = hoisted_bindings.get(name)
+                    if (
+                        name in conflicting_names
+                        or "*" in seen_accesses
+                        or (existing_target is None and name in seen_accesses)
+                        or (
+                            existing_target is not None
+                            and (existing_target != target or name in seen_rebindings)
+                        )
+                    ):
+                        safe_to_hoist = False
+                        break
+                    regular_bindings[name] = target
+                if not safe_to_hoist:
+                    break
+
+            if safe_to_hoist:
+                code = import_body
+                hoisted_bindings.update(regular_bindings)
+                for canonical, source in regular_imports:
+                    if canonical in import_codes:
+                        continue
+                    import_codes.add(canonical)
+                    imports.append(source)
+            elif future_items:
+                # Future imports must remain at the beginning of the combined module;
+                # retain every ordinary import next to its original body.
+                code = "\n".join(
+                    (*[source for _canonical, source in regular_imports], import_body)
+                ).strip("\n")
+        if code.strip():
+            body.append(code)
+        accesses, rebindings = _code_name_accesses(code)
+        seen_accesses.update(accesses)
+        seen_rebindings.update(rebindings)
+    return "\n".join((*future_imports, *imports, *body))
+
+
+def _rename_display_replay_temps(
+    graph: ReplayGraph,
+    names: Mapping[str, str],
+    code: str,
+) -> str:
+    """Replace surviving graph temporaries with collision-safe semantic names."""
+    if not graph.display or _REPLAY_TEMP_PREFIX not in code:
+        return code
+
+    module = ast.parse(code, mode="exec")
+    surviving_temps = {
+        node.id
+        for node in ast.walk(module)
+        if isinstance(node, ast.Name) and node.id.startswith(_REPLAY_TEMP_PREFIX)
+    }
+    if not surviving_temps:
+        return code
+
+    accessed, rebound = _code_name_accesses(code)
+    used_names = {
+        name
+        for name in graph.reserved_names | accessed | rebound
+        if not name.startswith(_REPLAY_TEMP_PREFIX)
+    }
+    replacements: dict[str, str] = {}
+    for node in graph.nodes:
+        temporary_name = names.get(node.key)
+        if temporary_name not in surviving_temps or temporary_name in replacements:
+            continue
+        if node.kind == "file_load":
+            base_name = "loaded_data"
+        elif node.kind == "source_view":
+            base_name = "source_data"
+        elif node.kind == "operation":
+            preferred_output_method = getattr(
+                node.payload["operation"],
+                "preferred_replay_output_name",
+                None,
+            )
+            preferred_output = (
+                preferred_output_method() if callable(preferred_output_method) else None
+            )
+            base_name = preferred_output or "processed_data"
+        else:
+            base_name = "script_result"
+
+        candidate = base_name
+        suffix = 2
+        while candidate in used_names:
+            candidate = f"{base_name}_{suffix}"
+            suffix += 1
+        replacements[temporary_name] = candidate
+        used_names.add(candidate)
+
+    renamed = _replace_ast_names(code, module, replacements)
+    return _format_long_call_assignments(renamed)
+
+
+def _extension_script_references(
+    graph: ReplayGraph, *, preserve_versions: bool
+) -> dict[str, tuple[pathlib.Path, str | None, str | None]]:
+    """Resolve script paths, direct function names and required versions.
+
+    A recorded interpreter context uses the public runner. Only direct calls
+    need a function binding and a script import in the notebook.
+    """
+    from erlab._provenance._operations._extension import ExtensionRoutineOperation
+    from erlab.extensions import ExtensionNotFoundError
+    from erlab.extensions._api import _resolve_registered_script_capability
+
+    references: dict[str, tuple[pathlib.Path, str | None, str | None]] = {}
+    for node in graph.nodes:
+        capability_kind: typing.Literal["routine", "loader"]
+        if _is_extension_loader_node(node):
+            replay_call = node.payload["load_source"].replay_call
+            script_name = replay_call.target
+            capability_kind = "loader"
+            capability_id = replay_call.capability_id
+            recorded_hash = replay_call.source_hash
+            isolated = replay_call.execution is not None
+        elif node.kind == "operation" and isinstance(
+            node.payload.get("operation"), ExtensionRoutineOperation
+        ):
+            operation = typing.cast(
+                "ExtensionRoutineOperation", node.payload["operation"]
+            )
+            script_name = operation.script_name
+            capability_kind = "routine"
+            capability_id = operation.routine_id
+            recorded_hash = operation.source_hash
+            isolated = operation.execution_options is not None
+        else:
+            continue
+        try:
+            reference = _resolve_registered_script_capability(
+                script_name,
+                capability_kind,
+                typing.cast("str", capability_id),
+            )
+        except ExtensionNotFoundError as exc:
+            raise ReplayGraphError(
+                "Extension call does not have a registered local script"
+            ) from exc
+        exact_source = preserve_versions or isolated
+        if exact_source and recorded_hash != reference.source_hash:
+            raise ReplayGraphError(
+                f"Recorded version of extension {script_name!r} is unavailable"
+            )
+        references[node.key] = (
+            pathlib.Path(reference.registered_path).expanduser().resolve(),
+            None if isolated else reference.descriptor.function_name,
+            recorded_hash if exact_source else None,
+        )
+    return references
+
+
+def _binding_assignments_code(assignments: Sequence[tuple[str, str]]) -> str:
+    """Publish bindings from one namespace without replacing another input early."""
+    source_names = [_code_name_accesses(value)[0] for _target, value in assignments]
+    parallel = any(
+        target in reads
+        for index, (target, _value) in enumerate(assignments)
+        for other_index, reads in enumerate(source_names)
+        if index != other_index
+    )
+    if parallel:
+        return (
+            f"{', '.join(target for target, _value in assignments)} = "
+            f"{', '.join(value for _target, value in assignments)}"
+        )
+    return "\n".join(f"{target} = {value}" for target, value in assignments)
+
+
+def _module_future_imports(
+    code: str, *, code_analyzer: _CodeAnalyzer
+) -> frozenset[str]:
+    """Record active future features before one source module is split or simplified."""
+    module = _parse_replay_code(code, analyzer=code_analyzer).module
+    features: set[str] = set()
+    for statement in module.body:
+        if not (
+            isinstance(statement, ast.ImportFrom) and statement.module == "__future__"
+        ):
+            continue
+        for alias in statement.names:
+            feature = getattr(__future__, alias.name)
+            mandatory = feature.getMandatoryRelease()
+            if mandatory is None or mandatory > sys.version_info:
+                features.add(alias.name)
+    return frozenset(features)
+
+
+def _validate_module_future_imports(modules: Sequence[frozenset[str]]) -> None:
+    """Reject source modules that require different module-wide compiler flags."""
+    if not modules:
+        return
+    first = modules[0]
+    differences: set[str] = set().union(*(first ^ features for features in modules[1:]))
+    if differences:
+        raise ReplayGraphError(
+            "Cannot combine Python modules with incompatible future imports: "
+            + ", ".join(sorted(differences))
+        )
+
+
+def _partition_emission_prologues(
+    chunks: Sequence[tuple[str, bool]],
+) -> tuple[str, list[tuple[str, bool]]]:
+    """Keep module declarations before the ordered notebook statements."""
+    module_docstring: str | None = None
+    future_prologues: list[str] = []
+    bodies = list(chunks)
+    for index, (chunk, group_imports) in enumerate(chunks):
+        docstring, chunk_future_imports, body = _partition_module_prologue(chunk)
+        if docstring is not None:
+            if module_docstring is None:
+                module_docstring = docstring
+            else:
+                body = "\n".join(part for part in (docstring, body) if part)
+        if chunk_future_imports:
+            future_prologues.append(chunk_future_imports)
+        bodies[index] = (body, group_imports)
+
+    future_import_code = _group_framework_imports(
+        tuple((future_prologue, True) for future_prologue in future_prologues)
+    )
+    module_prologue = "\n".join(
+        part for part in (module_docstring, future_import_code) if part
+    )
+    return module_prologue, bodies
+
+
+def emit_replay_code(
+    graph: ReplayGraph,
+    *,
+    output_name: str | None = None,
+    include_all_aliases: bool = False,
+    input_name_overrides: Mapping[str, str] | None = None,
+    include_framework_imports: bool = False,
+    publish_output: bool = False,
+    required_public_bindings: Collection[str] = (),
+    shared_callers: Collection[str] = (),
+    code_analyzer: _CodeAnalyzer | None = None,
+    preserve_extension_versions: bool = False,
+) -> str:
+    from erlab._provenance._operations._core import PythonOperation
+    from erlab._provenance._operations._extension import ExtensionRoutineOperation
+
+    code_analyzer = code_analyzer or _CodeAnalyzer()
+    _validate_module_future_imports(graph.source_module_futures)
+    input_name_overrides = dict(input_name_overrides or {})
+    required_input_keys = set(graph.required_input_keys())
+    if unknown_keys := input_name_overrides.keys() - required_input_keys:
+        raise ReplayGraphError(
+            f"Replay input override references unknown key {min(unknown_keys)!r}"
+        )
+    for input_name in input_name_overrides.values():
+        if not input_name.isidentifier() or keyword.iskeyword(input_name):
+            raise ReplayGraphError(
+                f"Replay input name {input_name!r} is not a valid Python identifier"
+            )
+    if len(set(input_name_overrides.values())) != len(input_name_overrides):
+        raise ReplayGraphError("Replay input overrides must use distinct names")
+    node_by_key = {node.key: node for node in graph.nodes}
+    # Count data operands, not the context argument or another name for the
+    # same slot. Other selected scopes can also read a caller's value.
+    consumers: Counter[str] = Counter()
+    for node in graph.nodes:
+        if node.kind == "caller_input" and node.payload["name"] in shared_callers:
+            consumers[node.key] += 1
+        elif node.kind == "script":
+            aliases = node.payload.get("shared_inputs", {})
+            consumers.update(
+                _emitted_node_key(graph, node_by_key, key)
+                for slot, key in node.payload["bindings"]
+                if slot not in aliases
+            )
+        elif node.parents and node.kind not in {"setup", "relay", "source_view"}:
+            consumers[_emitted_node_key(graph, node_by_key, node.parents[0])] += 1
+            for _, key in node.payload.get("input_bindings", ()):
+                consumers[_emitted_node_key(graph, node_by_key, key)] += 1
+    shared = {key for key, count in consumers.items() if count > 1}
+    # A selection or Python result can still refer to its input. Resolve
+    # this before a metadata setter chooses whether to reuse the input name.
+    for node in graph.nodes:
+        if node.kind != "file_load" and not shared.isdisjoint(node.parents):
+            shared.add(node.key)
+    names = _node_names(
+        graph,
+        shared=shared,
+        output_name=output_name,
+        input_name_overrides=input_name_overrides,
+    )
+    extension_references = _extension_script_references(
+        graph, preserve_versions=preserve_extension_versions
+    )
+    protected_graph = any(node.kind == "external_input" for node in graph.nodes)
+    aliases = list(graph.aliases) if include_all_aliases else []
+    if output_name is not None:
+        output_key = typing.cast("str", graph.output_key)
+        output_alias = (output_name, output_key)
+        output_node = node_by_key[output_key]
+        omit_mutating_display_alias = (
+            graph.display
+            and output_node.kind == "operation"
+            and bool(
+                getattr(
+                    output_node.payload["operation"],
+                    "statement_mutates_input",
+                    False,
+                )
+            )
+        )
+        if (
+            publish_output or not omit_mutating_display_alias
+        ) and output_alias not in aliases:
+            aliases = [*aliases, output_alias]
+    remaining_uses: Counter[str] = Counter()
+    for replay_node in graph.nodes:
+        if replay_node.kind in {"operation", "script", "watched_input"}:
+            remaining_uses.update(
+                _emitted_node_key(graph, node_by_key, key)
+                for key in replay_node.parents
+            )
+    remaining_uses.update(
+        _emitted_node_key(graph, node_by_key, key) for _name, key in aliases
+    )
+    owned_names = {
+        names[node.key]: node.key
+        for node in graph.nodes
+        if node.kind == "external_input"
+    }
+    chunks: list[tuple[str, bool]] = []
+    chunk_external_names: list[tuple[str, ...]] = []
+    chunk_implicit_imports: list[bool] = []
+    extension_setup_chunks: list[tuple[str, bool]] = []
+    materialized_aliases: dict[str, str] = {}
+    materialized_binding_names = set(names.values())
+    reserved_binding_names: set[str] = set()
+    required_public_bindings = set(required_public_bindings)
+    for replay_node in graph.nodes:
+        node_codes = [
+            replay_node.payload.get(field)
+            for field in ("code", "load_code")
+            if not (_is_extension_loader_node(replay_node) and field == "load_code")
+        ]
+        node_codes.extend(replay_node.payload.get("codes", ()))
+        for code in node_codes:
+            if not isinstance(code, str):
+                continue
+            analysis = _parse_replay_code(
+                code,
+                kind="Script" if replay_node.kind == "script" else "Generated",
+                analyzer=code_analyzer,
+            )
+            accesses, rebindings = _code_name_accesses(code, analysis=analysis)
+            reserved_binding_names.update(accesses | rebindings)
+            required_public_bindings.update(analysis.deferred_reads)
+    extension_binding_names = {
+        *graph.reserved_names,
+        *reserved_binding_names,
+        *names.values(),
+        *_REPLAY_ALIASES,
+        "erlab",
+        "load_script",
+        "np",
+        "numpy",
+        "pathlib",
+        "xr",
+        "xarray",
+    }
+    external_load_script_name: str | None = None
+    if "load_script" in graph.external_names and any(
+        function is not None for _, function, _ in extension_references.values()
+    ):
+        external_load_script_name = "input_data"
+        suffix = 2
+        while external_load_script_name in extension_binding_names:
+            external_load_script_name = f"input_data_{suffix}"
+            suffix += 1
+        extension_binding_names.add(external_load_script_name)
+    extension_script_bindings: dict[tuple[pathlib.Path, str | None], str] = {}
+    for source_path, function_name, source_hash in extension_references.values():
+        if (
+            function_name is None
+            or (source_path, source_hash) in extension_script_bindings
+        ):
+            continue
+        module_base = re.sub(r"\W", "_", source_path.stem)
+        if not module_base.isidentifier() or keyword.iskeyword(module_base):
+            module_base = "extension_script"
+        module_name = module_base
+        suffix = 2
+        while module_name in extension_binding_names:
+            module_name = f"{module_base}_{suffix}"
+            suffix += 1
+        extension_binding_names.add(module_name)
+        extension_script_bindings[source_path, source_hash] = module_name
+    active_setup_key: str | None = None
+
+    def append_code(
+        code: str,
+        *,
+        allowed_accesses: Collection[str] | None = None,
+        group_imports: bool = False,
+        external_names: tuple[str, ...] = (),
+        uses_implicit_framework_imports: bool = True,
+    ) -> None:
+        if protected_graph:
+            try:
+                scope_names = _emission_chunk_names(code)
+            except SyntaxError as exc:
+                raise ReplayGraphError(
+                    "Generated replay code is not valid Python"
+                ) from exc
+            stores = scope_names.stores
+            if "*" in stores:
+                raise ReplayGraphError(
+                    "Generated multi-input code contains an opaque namespace import"
+                )
+            if collision := sorted(stores & _REPLAY_PROTECTED_NAMES):
+                raise ReplayGraphError(
+                    "Generated multi-input code would overwrite replay global "
+                    f"{collision[0]!r}"
+                )
+            if allowed_accesses is not None:
+                live_names = {
+                    name
+                    for name, owner_key in owned_names.items()
+                    if remaining_uses[owner_key]
+                }
+                if collision := sorted(
+                    scope_names.loads & live_names - set(allowed_accesses)
+                ):
+                    raise ReplayGraphError(
+                        "Generated multi-input code would access unrelated "
+                        f"provenance name {collision[0]!r}"
+                    )
+            for store_name in stores:
+                owner_key = owned_names.get(store_name)
+                if owner_key is None:
+                    continue
+                if remaining_uses[owner_key]:
+                    raise ReplayGraphError(
+                        "Generated multi-input code would overwrite unrelated "
+                        f"provenance name {store_name!r}"
+                    )
+                owned_names.pop(store_name)
+        chunks.append((code, graph.display and group_imports))
+        chunk_external_names.append(external_names)
+        chunk_implicit_imports.append(uses_implicit_framework_imports)
+
+    def consume(keys: Collection[str]) -> None:
+        for key in keys:
+            remaining_uses[_emitted_node_key(graph, node_by_key, key)] -= 1
+
+    if extension_script_bindings:
+        if external_load_script_name is not None:
+            extension_setup_chunks.append(
+                (f"{external_load_script_name} = load_script", False)
+            )
+        extension_setup_chunks.append(
+            ("from erlab.extensions import load_script", graph.display)
+        )
+        for (
+            source_path,
+            source_hash,
+        ), module_name in extension_script_bindings.items():
+            version_arg = (
+                "" if source_hash is None else f", expected_source_hash={source_hash!r}"
+            )
+            extension_setup_chunks.append(
+                (
+                    f"{module_name} = load_script({str(source_path)!r}{version_arg})",
+                    False,
+                )
+            )
+
+    versioned_files = set()
+
+    def notebook_inputs(
+        bindings: Mapping[str, str], codes: Sequence[str], aliases: Mapping[str, str]
+    ) -> dict[str, str]:
+        # Copy only a written operand whose original value another path needs.
+        values = {slot: names[key] for slot, key in bindings.items()}
+        if shared.isdisjoint(bindings.values()):
+            return values
+        owners = {slot: aliases.get(slot, slot) for slot in bindings}
+        statements = (
+            stmt
+            for code in codes
+            for stmt in _parse_replay_code(code, analyzer=code_analyzer).module.body
+        )
+        for slot in sorted(_updated_inputs(statements, owners)):
+            if bindings[slot] in shared:
+                target = slot
+                if target in materialized_binding_names:
+                    target = ToolProvenanceSpec.available_input_name(
+                        slot, materialized_binding_names | reserved_binding_names
+                    )
+                materialized_binding_names.add(target)
+                append_code(f"{target} = {values[slot]}.copy(deep=True)")
+                values[slot] = target
+        return values
+
+    for node in graph.nodes:
+        if node.kind == "setup":
+            continue
+        if node.kind == "relay":
+            continue
+        name = names[node.key]
+        if node.kind == "file_load":
+            if (backing := node.payload.get("backing")) is not None:
+                # A name prompt can run the event loop after compilation.
+                try:
+                    backing.verify()
+                except OSError as exc:
+                    raise ReplayGraphError(str(exc)) from exc
+                versioned_files.add(name)
+            if _is_extension_loader_node(node):
+                from erlab._provenance._files import _extension_loader_load_code
+
+                script_path, function_name, source_hash = extension_references[node.key]
+                code = _extension_loader_load_code(
+                    node.payload["load_source"],
+                    assign=name,
+                    script_path=script_path,
+                    function_name=function_name,
+                    module_name=extension_script_bindings.get(
+                        (script_path, source_hash)
+                    ),
+                    backing=node.payload.get("backing"),
+                )
+                if code is None:
+                    raise ReplayGraphError("Cannot copy this file selection")
+                append_code(code, group_imports=True)
+                continue
+            active_name = typing.cast("str", node.payload["active_name"])
+            load_code = typing.cast("str", node.payload["load_code"])
+            setup_key = node.parents[0] if node.parents else None
+            if setup_key is not None and active_setup_key != setup_key:
+                setup_node = node_by_key[setup_key]
+                append_code(
+                    typing.cast("str", setup_node.payload["code"]),
+                    allowed_accesses=(),
+                    group_imports=True,
+                )
+                active_setup_key = setup_key
+            try:
+                code = _replace_code_identifiers(load_code, {active_name: name})
+            except SyntaxError as exc:
+                raise ReplayGraphError("File replay code is not valid Python") from exc
+            if not _code_stores_name(code, name):
+                raise ReplayGraphError("File replay code does not assign its output")
+            append_code(code, allowed_accesses=(), group_imports=True)
+        elif node.kind in {"caller_input", "external_input"}:
+            row = node.payload.get("checkpoint")
+            if row is not None and node.key not in input_name_overrides:
+                raise ReplayGraphError(
+                    f"Supply a notebook name for checkpointed revision "
+                    f"{row.revision_id!r} (file {row.backing.path!r})."
+                )
+            continue
+        elif node.kind == "image":
+            parent = names[node.parents[0]]
+            consume(node.parents)
+            append_code(
+                f"{name} = {parent} if {parent}.dtype == 'float32' else "
+                f"{parent}.astype('float64', copy=False)",
+                allowed_accesses=(parent,),
+            )
+        elif node.kind == "watched_input":
+            watch = node.payload["watch"]
+            if names[node.parents[0]] != watch.variable:
+                raise ReplayGraphError(
+                    "The watched variable conflicts with another input."
+                )
+            consume(node.parents)
+            append_code(
+                f"{name} = {watch.expression()}", allowed_accesses=(watch.variable,)
+            )
+        elif node.kind == "live_input":
+            raise ReplayGraphError("Live inputs cannot be emitted as replay code")
+        elif node.kind == "source_view":
+            continue
+        elif node.kind == "operation":
+            parent_name = names[node.parents[0]]
+            context_name = names[node.parents[1]]
+            operation = node.payload["operation"]
+            if isinstance(operation, ExtensionRoutineOperation):
+                path, function_name, source_hash = extension_references[node.key]
+                if function_name is None:
+                    call = operation.invocation(script=str(path))
+                    consume(node.parents)
+                    append_code(
+                        f"{name} = {call.expression({'data': parent_name})}",
+                        allowed_accesses=(parent_name,),
+                    )
+                    continue
+                module_name = extension_script_bindings[path, source_hash]
+                consume(node.parents)
+                append_code(
+                    operation._bound_script_statement_code(
+                        parent_name,
+                        output_name=name,
+                        module_name=module_name,
+                        function_name=function_name,
+                    ),
+                    allowed_accesses=(parent_name,),
+                )
+            else:
+                inputs = dict(node.payload.get("input_bindings", ()))
+                if isinstance(operation, PythonOperation):
+                    bound_input_names = notebook_inputs(
+                        {"data": node.parents[0], **inputs},
+                        [operation.editable_code()],
+                        {},
+                    )
+                    parent_name = bound_input_names.pop("data")
+                else:
+                    bound_input_names = {
+                        slot: names[key] for slot, key in inputs.items()
+                    }
+                consume(node.parents)
+                statement = _operation_replay_code(
+                    operation,
+                    active_name=name,
+                    context_name=context_name,
+                    parent_name=parent_name,
+                    bound_inputs=bound_input_names,
+                    reserved_names=(
+                        graph.reserved_names
+                        | reserved_binding_names
+                        | set(names.values())
+                    ),
+                )
+                append_code(
+                    statement,
+                    group_imports=True,
+                    allowed_accesses=(
+                        parent_name,
+                        context_name,
+                        *bound_input_names.values(),
+                    ),
+                )
+        elif node.kind == "script":
+            codes = list(typing.cast("tuple[str, ...]", node.payload["codes"]))
+            opaque_namespace = any(
+                _parse_replay_code(code, analyzer=code_analyzer).opaque
+                for code in codes
+            )
+            external_names_by_code = list(
+                typing.cast(
+                    "tuple[tuple[str, ...], ...]",
+                    node.payload["external_names"],
+                )
+            )
+            implicit_imports_by_code = list(
+                typing.cast(
+                    "tuple[bool, ...]",
+                    node.payload["uses_implicit_framework_imports"],
+                )
+            )
+            hoist_imports = list(
+                typing.cast(
+                    "tuple[bool, ...]",
+                    node.payload["hoist_imports"],
+                )
+            )
+            active_name = typing.cast("str", node.payload["active_name"])
+            input_replacements: dict[str, str] = {}
+            inline_input_aliases: dict[str, str] = {}
+            input_assignments: list[tuple[str, str]] = []
+            bindings = typing.cast(
+                "tuple[tuple[str, str], ...]", node.payload["bindings"]
+            )
+            shared_inputs = node.payload.get("shared_inputs", {})
+            input_values = notebook_inputs(dict(bindings), codes, shared_inputs)
+            if external_load_script_name is not None and not any(
+                input_name == "load_script" for input_name, _input_key in bindings
+            ):
+                codes = [
+                    _replace_code_identifiers(
+                        code, {"load_script": external_load_script_name}
+                    )
+                    for code in codes
+                ]
+                if active_name == "load_script":
+                    active_name = external_load_script_name
+            simplify_inputs = (
+                graph.display
+                and not opaque_namespace
+                and not any(_code_has_scoped_definition(code) for code in codes)
+            )
+            for input_name, _ in bindings:
+                input_value_name = input_values[
+                    shared_inputs.get(input_name, input_name)
+                ]
+                if input_name == input_value_name:
+                    continue
+                if simplify_inputs and input_name not in required_public_bindings:
+                    if not _name_binding_is_needed(
+                        codes, input_name, code_analyzer=code_analyzer
+                    ):
+                        continue
+                    if not any(
+                        _code_stores_name(code, input_name)
+                        or input_value_name in _code_name_accesses(code)[1]
+                        for code in codes
+                    ):
+                        inline_input_aliases[input_name] = input_value_name
+                        continue
+                input_assignments.append((input_name, input_value_name))
+                materialized_aliases[input_name] = input_value_name
+            while inline_input_aliases:
+                assigned_names = {target for target, _value in input_assignments}
+                captures = {
+                    target: value
+                    for target, value in inline_input_aliases.items()
+                    if value in assigned_names
+                }
+                if not captures:
+                    break
+                input_assignments.extend(captures.items())
+                materialized_aliases.update(captures)
+                for target in captures:
+                    del inline_input_aliases[target]
+            input_replacements.update(inline_input_aliases)
+            # All bindings refer to the namespace before this script starts. Publish
+            # dependent aliases together so a renamed input cannot replace a value
+            # still needed by another input, including function globals and defaults.
+            consume(node.parents)
+            if input_assignments:
+                append_code(_binding_assignments_code(input_assignments))
+            if input_replacements:
+                try:
+                    codes = [
+                        _replace_code_identifiers(code, input_replacements)
+                        for code in codes
+                    ]
+                except SyntaxError as exc:
+                    raise ReplayGraphError(
+                        "Script replay code is not valid Python"
+                    ) from exc
+                active_name = input_replacements.get(active_name, active_name)
+            if (
+                graph.display
+                and active_name != name
+                and active_name not in input_values
+                and active_name not in input_replacements.values()
+            ):
+                try:
+                    codes = _replace_script_output_identifiers(
+                        codes,
+                        previous_name=active_name,
+                        output_name=name,
+                    )
+                except SyntaxError as exc:
+                    raise ReplayGraphError(
+                        "Script replay code is not valid Python"
+                    ) from exc
+                active_name = name
+            if (
+                graph.display
+                and not any(hoist_imports)
+                and len(set(implicit_imports_by_code)) == 1
+                and _is_receiver_assignment_chain(codes, active_name)
+            ):
+                codes = [
+                    _simplify_display_code(
+                        "\n".join(codes),
+                        inline_targets={active_name},
+                    )
+                ]
+                external_names_by_code = [
+                    tuple(
+                        sorted(
+                            {
+                                name
+                                for names_for_code in external_names_by_code
+                                for name in names_for_code
+                            }
+                        )
+                    )
+                ]
+                implicit_imports_by_code = [implicit_imports_by_code[0]]
+                hoist_imports = [False]
+            for code, group_imports, external_names, implicit_imports in zip(
+                codes,
+                hoist_imports,
+                external_names_by_code,
+                implicit_imports_by_code,
+                strict=True,
+            ):
+                append_code(
+                    code,
+                    group_imports=group_imports,
+                    external_names=external_names,
+                    uses_implicit_framework_imports=implicit_imports,
+                )
+            if active_name != name:
+                append_code(f"{name} = {active_name}")
+            active_setup_key = None
+        else:
+            raise ReplayGraphError(f"Unknown replay graph node kind {node.kind!r}")
+        owned_names[name] = node.key
+
+    alias_assignments: list[tuple[str, str]] = []
+    for public_name, key in aliases:
+        planned_name = names[key]
+        consume((key,))
+        if (
+            public_name != planned_name
+            and materialized_aliases.get(public_name) != planned_name
+        ):
+            alias_assignments.append((public_name, planned_name))
+    if alias_assignments:
+        append_code(_binding_assignments_code(alias_assignments))
+    module_prologue, chunks = _partition_emission_prologues(chunks)
+
+    implicit_framework_names: set[str] = set()
+    framework_import_targets: dict[str, str] = {}
+    for name, import_code in _REPLAY_FRAMEWORK_IMPORTS.items():
+        bindings = typing.cast("dict[str, str]", _import_binding_targets(import_code))
+        framework_import_targets[name] = bindings[name]
+
+    known_framework_bindings: dict[str, str] = {}
+    synthesize_framework_imports = (
+        include_framework_imports
+        or not graph.display
+        or _semantic_emitted_step_count(graph) > 1
+    )
+    for index, ((chunk, group_imports), implicit_imports) in enumerate(
+        zip(chunks, chunk_implicit_imports, strict=True)
+    ):
+        module = ast.parse(chunk, mode="exec")
+        loaded_names = {
+            node.id
+            for node in ast.walk(module)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        }
+        imported_bindings: dict[str, str] = {}
+        leading_imports, body = _leading_top_level_imports(chunk)
+        for canonical, _source in leading_imports:
+            bindings = _import_binding_targets(canonical)
+            if bindings is not None:
+                imported_bindings.update(bindings)
+
+        bindings_at_body = known_framework_bindings | imported_bindings
+        if implicit_imports:
+            framework_names = loaded_names & _REPLAY_FRAMEWORK_IMPORTS.keys()
+            implicit_framework_names.update(
+                framework_names
+                | (imported_bindings.keys() & _REPLAY_FRAMEWORK_IMPORTS.keys())
+            )
+            missing_imports = [
+                name
+                for name in _REPLAY_FRAMEWORK_IMPORTS
+                if name in framework_names
+                and (synthesize_framework_imports or name in graph.external_names)
+                and bindings_at_body.get(name) != framework_import_targets[name]
+            ]
+            if missing_imports:
+                missing_sources = [
+                    _REPLAY_FRAMEWORK_IMPORTS[name] for name in missing_imports
+                ]
+                chunk = "\n".join(
+                    (
+                        *(source for _canonical, source in leading_imports),
+                        *missing_sources,
+                        body,
+                    )
+                ).strip("\n")
+                chunks[index] = (chunk, graph.display or group_imports)
+                for name in missing_imports:
+                    imported_bindings[name] = framework_import_targets[name]
+
+        known_framework_bindings.update(imported_bindings)
+        _accesses, rebound_names = _code_name_accesses(body)
+        for name in rebound_names & _REPLAY_FRAMEWORK_IMPORTS.keys():
+            known_framework_bindings.pop(name, None)
+
+    external_capture_chunks: list[tuple[str, bool]] = []
+    external_name_replacements: dict[str, str] = {}
+    for external_name in sorted(
+        (graph.external_names & implicit_framework_names) - {"load_script"}
+    ):
+        replacement = "input_data"
+        suffix = 2
+        while replacement in extension_binding_names:
+            replacement = f"input_data_{suffix}"
+            suffix += 1
+        extension_binding_names.add(replacement)
+        external_name_replacements[external_name] = replacement
+        external_capture_chunks.append((f"{replacement} = {external_name}", False))
+
+    for index, ((chunk, group_imports), external_names) in enumerate(
+        zip(chunks, chunk_external_names, strict=True)
+    ):
+        replacements = {
+            name: external_name_replacements[name]
+            for name in external_names
+            if name in external_name_replacements
+        }
+        if replacements:
+            chunk = _replace_code_identifiers(chunk, replacements)
+        chunks[index] = (chunk, group_imports)
+
+    code = _group_framework_imports(
+        (
+            *external_capture_chunks,
+            *extension_setup_chunks,
+            *chunks,
+        )
+    )
+    cleaned_code = _rename_display_replay_temps(
+        graph,
+        names,
+        _cleanup_emitted_replay_code(
+            code,
+            protected_names=required_public_bindings
+            | set(extension_script_bindings.values())
+            | versioned_files,
+            output_names={public_name for public_name, _ in aliases},
+            code_analyzer=code_analyzer,
+        ),
+    )
+    if versioned_files:
+        cleaned_code = _format_long_call_assignments(cleaned_code)
+    return "\n\n".join(part for part in (module_prologue, cleaned_code) if part)
+
+
+def selected_steps_spec(
+    steps: Sequence[ReplayStep],
+    *,
+    input_name: str,
+    output_name: str,
+    input_alias: str | None = None,
+    image_output: bool = False,
+    script_inputs: Sequence[ScriptInput] = (),
+) -> ToolProvenanceSpec:
+    """Build a selected scope with explicit inputs and its original bindings."""
+    if input_alias is not None and input_alias != input_name:
+        steps = (
+            steps[0].model_copy(
+                update={"context_names": (input_alias, *steps[0].context_names)}
+            ),
+            *steps[1:],
+        )
+    input_names = dict.fromkeys(
+        (input_name, *(name for step in steps for name in step.input_bindings.values()))
+    )
+    recorded_inputs = {item.name: item for item in script_inputs}
+    spec = ToolProvenanceSpec(
+        kind="script",
+        start_label="Apply selected provenance steps",
+        active_name=output_name,
+        image_output=image_output,
+        primary_input=input_name,
+        script_inputs=tuple(
+            recorded_inputs.get(name, ScriptInput(name=name)) for name in input_names
+        ),
+        steps=tuple(steps),
+    )
+    caller_names, _ = _validate_script_provenance(
+        spec, allow_external_names=True, strict_replay_code=False
+    )
+    caller_names -= _REPLAY_FRAMEWORK_IMPORTS.keys()
+    if caller_names:
+        spec = spec.model_copy(
+            update={
+                "script_inputs": (
+                    *spec.script_inputs,
+                    *(
+                        recorded_inputs.get(name, ScriptInput(name=name))
+                        for name in sorted(caller_names)
+                    ),
+                )
+            }
+        )
+    return spec
+
+
+def selected_provenance_code(scopes: Sequence[SelectedProvenanceScope]) -> str:
+    """Emit notebook scopes in order with each public binding visible immediately."""
+    code_analyzer = _CodeAnalyzer()
+    replay_inputs = _ReplayInputs()
+    notebook_specs = tuple(scope.spec.as_bound_script() for scope in scopes)
+    reserved_names: set[str] = set()
+    for scope, spec in zip(scopes, notebook_specs, strict=True):
+        if spec.active_name is not None:
+            reserved_names.add(spec.active_name)
+        for item in spec.script_inputs:
+            reserved_names.add(item.name)
+            if item.name not in scope.input_scopes:
+                _validate_external_input_name(item.name)
+        for code in (
+            spec.seed_code,
+            *(getattr(step.operation, "code", None) for step in spec.steps),
+        ):
+            if isinstance(code, str):
+                accesses, stores = _code_name_accesses(
+                    code, analysis=_parse_replay_code(code, analyzer=code_analyzer)
+                )
+                reserved_names.update(accesses | stores)
+
+    def reserve_name(base: str) -> str:
+        candidate = base
+        suffix = 2
+        while candidate in reserved_names:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        reserved_names.add(candidate)
+        return candidate
+
+    # Resolve named inputs before rendering. An earlier output can be read
+    # both by a selected link and by its public notebook name.
+    caller_names: dict[str, dict[str, str]] = {}
+    callers: list[dict[str, _NotebookBinding]] = []
+    outputs: dict[str, _NotebookBinding] = {}
+    consumed: Counter[_NotebookBinding] = Counter()
+    for index, (scope, spec) in enumerate(zip(scopes, notebook_specs, strict=True)):
+        sources: dict[str, _NotebookBinding] = {}
+        for name, previous in scope.input_scopes.items():
+            if not 0 <= previous < index:
+                raise ReplayGraphError("Selected notebook scope has no earlier input")
+            previous_name = notebook_specs[previous].active_name
+            if previous_name is None:
+                raise ReplayGraphError("Selected notebook scope has no named output")
+            sources[name] = _NotebookBinding(previous, previous_name)
+        for item in scope.spec.replay_inputs:
+            if item.name in sources:
+                continue
+            revision = item.resolved_revision_id or item.revision_id
+            recorded = (
+                item.node_uid is not None
+                or revision is not None
+                or item.node_snapshot_token is not None
+                or item.source_spec is not None
+                or item.provenance_spec is not None
+            )
+            if not recorded:
+                consumed[outputs.get(item.name, _NotebookBinding(None, item.name))] += 1
+                continue
+            caller = item.name
+            if revision is not None:
+                names = caller_names.setdefault(item.name, {})
+                if revision not in names:
+                    names[revision] = reserve_name(item.name) if names else item.name
+                caller = names[revision]
+            sources[item.name] = _NotebookBinding(None, caller)
+        callers.append(sources)
+        consumed.update(set(sources.values()))
+        if spec.active_name is not None:
+            outputs[spec.active_name] = _NotebookBinding(index, spec.active_name)
+    shared = {binding for binding, count in consumed.items() if count > 1}
+    captures: dict[_NotebookBinding, str] = {}
+    scope_codes: list[str] = []
+    module_futures: list[frozenset[str]] = []
+    latest_opaque_scope = -1
+    deferred_reads: set[str] = set()
+    physical_namespace: dict[str, _NotebookBinding] = {}
+    logical_namespaces: list[dict[str, _NotebookBinding]] = []
+    logical_deferred_reads: list[set[str]] = []
+
+    def current_binding(name: str) -> _NotebookBinding:
+        return physical_namespace.get(name, _NotebookBinding(None, name))
+
+    def binding_name(
+        binding: _NotebookBinding, *, public_name: str, displaced: Collection[str] = ()
+    ) -> str:
+        if not binding.available:
+            raise ReplayGraphError(
+                f"Selected notebook binding {binding.name!r} was deleted"
+            )
+        if binding.scope is not None and binding.scope <= latest_opaque_scope:
+            raise ReplayGraphError(
+                "Selected notebook input crosses an opaque namespace import "
+                "or dynamic access"
+            )
+        if (
+            current_binding(binding.name) == binding
+            and binding.name not in displaced
+            and binding.name not in _REPLAY_PROTECTED_NAMES
+        ):
+            return binding.name
+        if binding not in captures:
+            captures[binding] = reserve_name(f"{public_name}_input")
+        return captures[binding]
+
+    for index, (scope, spec) in enumerate(zip(scopes, notebook_specs, strict=True)):
+        primary_scope = scope.input_scopes.get(spec.primary_input or "")
+        logical_namespace = (
+            {} if primary_scope is None else dict(logical_namespaces[primary_scope])
+        )
+        inherited_reads = (
+            set()
+            if primary_scope is None
+            else set(logical_deferred_reads[primary_scope])
+        )
+        explicit_bindings = callers[index]
+        for name, source in explicit_bindings.items():
+            if latest_opaque_scope >= 0 and (
+                source.scope is None or source.scope <= latest_opaque_scope
+            ):
+                raise ReplayGraphError(
+                    "Selected notebook input crosses an opaque namespace import "
+                    "or dynamic access"
+                )
+            if source.scope is not None:
+                explicit_bindings[name] = logical_namespaces[source.scope][source.name]
+        for item in scope.spec.replay_inputs:
+            if item.name not in explicit_bindings:
+                explicit_bindings[item.name] = logical_namespace.get(
+                    item.name, current_binding(item.name)
+                )
+        logical_namespace.update(explicit_bindings)
+        required_names = set(inherited_reads)
+        direct_names: set[str] = set()
+        possible_writes: set[str] = set()
+        replaced_names: set[str] = set()
+        opaque_namespace = False
+        codes = tuple(
+            code
+            for code in (
+                spec.seed_code,
+                *(getattr(step.operation, "code", None) for step in spec.steps),
+            )
+            if isinstance(code, str)
+        )
+        for code in codes:
+            analysis = _parse_replay_code(code, analyzer=code_analyzer)
+            direct_names.update(analysis.loads | analysis.incoming_bindings)
+            possible_writes.update(analysis.writes)
+            replaced_names.update(analysis.definite_writes)
+            required_names.update(analysis.deferred_reads)
+            opaque_namespace |= analysis.opaque
+        # A conditional write can retain the incoming value even without a direct
+        # read. Publish that value from the primary namespace, not an unrelated scope.
+        retained_names = {
+            name
+            for name in possible_writes - replaced_names
+            if (binding := logical_namespace.get(name)) is not None
+            and binding.available
+        }
+        required_names.update(retained_names)
+        required_names.update(
+            name
+            for name in direct_names
+            if _name_binding_is_needed(codes, name, code_analyzer=code_analyzer)
+        )
+        restores: list[tuple[str, str]] = []
+        for name in sorted(required_names - explicit_bindings.keys()):
+            binding = logical_namespace.get(name)
+            if binding is None:
+                if name in inherited_reads and name in physical_namespace:
+                    raise ReplayGraphError(
+                        "Selected notebook scope cannot resolve retained global "
+                        f"{name!r}"
+                    )
+                continue
+            if not binding.available or current_binding(name) != binding:
+                restores.append((name, binding_name(binding, public_name=name)))
+        needed_inputs = required_names | {
+            name for step in spec.steps for name in step.input_bindings.values()
+        }
+        if opaque_namespace:
+            needed_inputs.update(explicit_bindings)
+        if spec.primary_input is not None and any(
+            getattr(step.operation, "op", None) != "script_code"
+            or bool(set(step.context_names) & required_names)
+            for step in spec.steps
+        ):
+            needed_inputs.add(spec.primary_input)
+        displaced = {target for target, _value in restores}
+        bindings = {
+            name: binding_name(binding, public_name=name, displaced=displaced)
+            for name, binding in explicit_bindings.items()
+            if name in needed_inputs
+        }
+        restoration_code = _binding_assignments_code(restores) if restores else ""
+        if restoration_code:
+            for name, _value in restores:
+                physical_namespace[name] = logical_namespace[name]
+        graph = ReplayGraph(reserved_names=reserved_names, display=True)
+        graph.output_key = _compile_spec(
+            graph,
+            spec,
+            display=True,
+            trusted_user_code=False,
+            structured_file_replay=False,
+            external_inputs=None,
+            live_input_resolver=None,
+            allow_unresolved_inputs=False,
+            replay_inputs=replay_inputs,
+            caller_bindings=scope.input_scopes,
+            notebook_names=bindings,
+            code_analyzer=code_analyzer,
+        )
+        module_futures.extend(graph.source_module_futures)
+        shared_callers = {
+            value
+            for name, value in bindings.items()
+            if explicit_bindings[name] in shared
+        }
+        output = _NotebookBinding(index, spec.active_name) if spec.active_name else None
+        if shared_callers and output:
+            shared.add(output)
+        # Later consumers can add unique captures after a producer without changing
+        # its code. Only this final emitted code determines which names it replaces.
+        code = emit_replay_code(
+            graph,
+            output_name=spec.active_name,
+            include_framework_imports=len(scopes) > 1,
+            publish_output=output in consumed,
+            shared_callers=shared_callers,
+            required_public_bindings=deferred_reads | retained_names,
+            code_analyzer=code_analyzer,
+        )
+        scope_codes.append("\n".join(part for part in (restoration_code, code) if part))
+        effects = _parse_replay_code(code, kind="Generated", analyzer=code_analyzer)
+        accesses, stores = _code_name_accesses(code, analysis=effects)
+        reserved_names.update(accesses | stores)
+        if effects.opaque:
+            latest_opaque_scope = index
+        deferred_reads.update(effects.deferred_reads)
+        for name in effects.writes:
+            previous = logical_namespace.get(name)
+            available = name not in effects.deletions and (
+                name in effects.definite_bindings
+                or previous is None
+                or previous.available
+            )
+            binding = _NotebookBinding(index, name, available)
+            logical_namespace[name] = binding
+            physical_namespace[name] = binding
+        logical_namespaces.append(logical_namespace)
+        logical_deferred_reads.append(inherited_reads | effects.deferred_reads)
+
+    _validate_module_future_imports(module_futures)
+    chunks: list[tuple[str, bool]] = [
+        (f"{alias} = {binding.name}", False)
+        for binding, alias in captures.items()
+        if binding.scope is None
+    ]
+    for index, code in enumerate(scope_codes):
+        chunks.append((code, True))
+        chunks.extend(
+            (f"{alias} = {binding.name}", False)
+            for binding, alias in captures.items()
+            if binding.scope == index
+        )
+    module_prologue, chunks = _partition_emission_prologues(chunks)
+    return "\n".join(
+        part for part in (module_prologue, _group_framework_imports(chunks)) if part
+    )
+
+
+def script_inputs_code(
+    script_inputs: Sequence[typing.Any],
+    *,
+    display: bool,
+    input_store: ReplayStore | None = None,
+) -> str:
+    replay_inputs = _ReplayInputs(input_store)
+    reserved_names: set[str] = set()
+    for script_input in script_inputs:
+        reserved_names.add(script_input.name)
+        reserved_names.update(
+            _reserved_names_from_spec(
+                replay_inputs.script(script_input),
+                replay_inputs,
+            )
+        )
+    graph = ReplayGraph(reserved_names=reserved_names, display=display)
+    for script_input in script_inputs:
+        input_key, _revision = _compile_script_input(
+            graph,
+            script_input,
+            display=display,
+            trusted_user_code=False,
+            structured_file_replay=False,
+            external_inputs=None,
+            live_input_resolver=None,
+            allow_unresolved_inputs=False,
+            replay_inputs=replay_inputs,
+            code_analyzer=_CodeAnalyzer(),
+        )
+        graph.add_alias(script_input.name, input_key)
+    return emit_replay_code(graph, include_all_aliases=True)

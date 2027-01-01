@@ -9,7 +9,7 @@ from qtpy import QtCore, QtWidgets
 from erlab.interactive._code_trust._api import manifest_review_text
 
 if typing.TYPE_CHECKING:
-    from erlab.interactive._code_trust._core import CodeTrustManifest
+    from erlab._code_trust import CodeTrustManifest
 
 
 class _CodeTrustBanner(QtWidgets.QFrame):

@@ -1090,13 +1090,12 @@ def remove_stripe(
         cropped["alpha"], cropped.polyfit("alpha", deg).polyfit_coefficients
     )
 
-    with xr.set_options(keep_attrs=True):
-        stripe = xr.ones_like(darr).isel(eV=0).squeeze()
-        sel_kw_copy = sel_kw.copy()
-        sel_kw_copy.pop("eV", None)
-        stripe.loc[sel_kw_copy] = (poly_fit / cropped).mean("eV", skipna=True)
-        corrected = darr * stripe
+    stripe = xr.ones_like(darr).isel(eV=0).squeeze()
+    sel_kw_copy = sel_kw.copy()
+    sel_kw_copy.pop("eV", None)
+    stripe.loc[sel_kw_copy] = (poly_fit / cropped).mean("eV", skipna=True)
+    corrected = (darr * stripe).assign_attrs(darr.attrs)
 
-        if full:
-            return corrected, stripe
-        return corrected
+    if full:
+        return corrected, stripe
+    return corrected

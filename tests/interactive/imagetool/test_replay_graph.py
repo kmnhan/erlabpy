@@ -9,6 +9,7 @@ import textwrap
 import typing
 import weakref
 from collections.abc import Collection, Mapping
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -16,58 +17,24 @@ import xarray as xr
 
 import erlab
 import erlab.extensions._api as extension_api
-from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
-from erlab.interactive.imagetool._load_source import _register_local_callable_loader
-from erlab.interactive.imagetool._provenance import _execution, _graph
-from erlab.interactive.imagetool._provenance._code import (
+from erlab._provenance import _execution, _records, _replay
+from erlab._provenance._code import (
     _SCRIPT_REPLAY_ALLOWED_BUILTINS,
     _code_uses_name,
     _code_uses_name_any_scope,
     _CodeAnalyzer,
     _replace_code_identifiers,
-    _simplify_display_code,
     _symbol_table_dependencies,
 )
-from erlab.interactive.imagetool._provenance._execution import (
-    execute_replay_graph,
-    rebuild_script_inputs,
-    rebuild_script_provenance,
+from erlab._provenance._execution import (
+    replay_file_provenance,
     replay_script_provenance,
+    replay_with_inputs,
+    resolve_script_inputs,
     script_provenance_replayable,
 )
-from erlab.interactive.imagetool._provenance._graph import (
-    ReplayGraph,
-    ReplayGraphError,
-    ResolvedReplayInput,
-    SelectedProvenanceScope,
-    _code_name_accesses,
-    _compact_replay_temp_names,
-    _file_seed_code_parts,
-    _group_framework_imports,
-    _import_binding_targets,
-    _inline_adjacent_replay_assignments,
-    _inline_simple_name_aliases,
-    _inline_single_use_replay_names,
-    _is_future_import,
-    _leading_top_level_imports,
-    _operation_replay_code,
-    _remove_unused_generated_copies,
-    _replace_ast_names,
-    _script_function_dependencies,
-    _script_seed_file_load_parts,
-    _simple_name_assignment,
-    _single_assignment_output_name,
-    _statement_scope_names,
-    _validate_script_code_names,
-    _validate_script_provenance,
-    compile_replay_graph,
-    emit_replay_code,
-    script_inputs_code,
-    selected_provenance_code,
-    selected_steps_code,
-    selected_steps_spec,
-)
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance._files import _register_local_callable_loader
+from erlab._provenance._model import (
     FileDataSelection,
     FileLoadSource,
     FileReplayCall,
@@ -89,18 +56,29 @@ from erlab.interactive.imagetool._provenance._model import (
     script,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    AverageOperation,
+from erlab._provenance._operations import (
+    AffineCoordOperation,
+    AssignCoord1DOperation,
+    AssignCoordsOperation,
+    AssignScalarCoordOperation,
+    BoxcarFilterOperation,
     CoarsenOperation,
     ConcatOperation,
     CorrectWithEdgeOperation,
     DivideByCoordOperation,
+    DropScalarCoordsOperation,
     ExtensionRoutineOperation,
     GaussianFilterOperation,
+    GoldCorrectionOperation,
+    GoldEdgeOperation,
+    GoldFitOperation,
     ImageDerivativeOperation,
     IselOperation,
     KspaceWorkFunctionOperation,
     ModelFitOperation,
+    NormalizeOperation,
+    PythonOperation,
+    QSelAggregationOperation,
     QSelOperation,
     RenameOperation,
     RotateOperation,
@@ -110,12 +88,39 @@ from erlab.interactive.imagetool._provenance._operations import (
     SortCoordOrderOperation,
     SqueezeOperation,
     TransposeOperation,
+    UniformInterpolationOperation,
 )
-from erlab.interactive.imagetool._provenance._trust import (
+from erlab._provenance._replay import (
+    ReplayGraph,
+    ReplayGraphError,
+    ResolvedReplayInput,
+    SelectedProvenanceScope,
+    _code_name_accesses,
+    _file_seed_code_parts,
+    _group_framework_imports,
+    _import_binding_targets,
+    _is_future_import,
+    _leading_top_level_imports,
+    _operation_replay_code,
+    _replace_ast_names,
+    _script_function_dependencies,
+    _script_seed_file_load_parts,
+    _simple_name_assignment,
+    _single_assignment_output_name,
+    _statement_scope_names,
+    _validate_script_code_names,
+    _validate_script_provenance,
+    compile_replay_graph,
+    emit_replay_code,
+    script_inputs_code,
+    selected_provenance_code,
+    selected_steps_spec,
+)
+from erlab._provenance._trust import (
     provenance_code_trust_entries,
-    provenance_replay_graph_code_trust_entries,
     provenance_requires_code_trust,
 )
+from erlab.interactive._code_trust import issue_execution_capability, new_document_trust
 
 
 def _authorize_execution(entries: tuple[typing.Any, ...]) -> object:
@@ -131,6 +136,13 @@ def _exec_generated_code(
     namespace = dict(namespace_items or {})
     exec(code, namespace, namespace)  # noqa: S102
     return namespace
+
+
+def _selected_steps_code(steps, *, input_name, output_name, input_alias=None) -> str:
+    spec = selected_steps_spec(
+        steps, input_name=input_name, output_name=output_name, input_alias=input_alias
+    )
+    return selected_provenance_code((SelectedProvenanceScope(spec, {}),))
 
 
 def _selected_script_scope(
@@ -192,8 +204,9 @@ def test_captured_input_trust_inventory_matches_replay_bindings() -> None:
         spec, location_prefix="copied", live_input_resolver=resolve
     )
     authorization = _authorize_execution(entries)
-    graph = compile_replay_graph(spec, live_input_resolver=resolve)
-    actual = execute_replay_graph(graph, authorize=lambda _entries: authorization)
+    actual = _execution._replay(
+        spec, live_input_resolver=resolve, authorization=authorization
+    )
     xr.testing.assert_identical(actual, source + 2)
     xr.testing.assert_identical(source, original)
 
@@ -211,20 +224,20 @@ def test_captured_input_trust_inventory_matches_replay_bindings() -> None:
         }
     )
     with pytest.raises(ReplayGraphError, match="not trusted"):
-        execute_replay_graph(
-            compile_replay_graph(changed, live_input_resolver=resolve),
-            authorize=lambda _entries: authorization,
+        _execution._replay(
+            changed, live_input_resolver=resolve, authorization=authorization
         )
 
 
 def test_concrete_bound_input_operation_replays_without_stored_code() -> None:
     data = xr.DataArray(
-        np.arange(6.0).reshape(2, 3),
-        dims=("y", "x"),
+        [[np.nan, 3.0], [1.0, 4.0], [2.0, np.nan]],
+        dims=("x", "y"),
         coords={"y": [0, 1], "x": [0.0, 1.0, 2.0]},
-        name="data",
+        name="intensity",
+        attrs={"units": "counts"},
     )
-    shift_data = xr.DataArray([0.0, 1.0], dims="y", coords={"y": [0, 1]})
+    shift_data = xr.DataArray([0.0, 1.0], dims="y", coords={"y": [0, 1]}, name="offset")
     operation = ShiftFromInputOperation(along="x", negate=True)
     spec = script(
         start_label="Shift ImageTool data",
@@ -245,50 +258,37 @@ def test_concrete_bound_input_operation_replays_without_stored_code() -> None:
     assert reparsed.steps[0].input_bindings == {"shift": "shift"}
     assert provenance_requires_code_trust(reparsed) is False
 
-    graph = compile_replay_graph(
-        reparsed,
-        external_inputs={"data": data, "shift": shift_data},
-    )
-    operation_node = next(node for node in graph.nodes if node.kind == "operation")
-    assert operation_node.payload["input_bindings"] == (
-        ("shift", operation_node.parents[2]),
-    )
-    expected = erlab.analysis.transform.shift(data, -shift_data, along="x")
-    xr.testing.assert_identical(execute_replay_graph(graph), expected)
+    inputs = {"data": data, "shift": shift_data}
+    # The negative one-sample shift keeps the valid count next to the NaN.
+    expected = data.copy(data=np.array([[np.nan, 4.0], [1.0, np.nan], [2.0, np.nan]]))
+    xr.testing.assert_identical(replay_script_provenance(reparsed, inputs), expected)
 
     display_graph = compile_replay_graph(reparsed, display=True)
     code = emit_replay_code(display_graph, output_name="shifted")
     namespace = _exec_generated_code(
         code,
-        {"data": data, "shift": shift_data, "era": erlab.analysis},
+        {**inputs, "era": erlab.analysis},
     )
     xr.testing.assert_identical(namespace["shifted"], expected)
 
     prefix = reparsed._prefix_before_ref(
         _ProvenanceStepRef("operation", operation_index=0)
     )
-    assert prefix.active_name == "data"
-    assert tuple(item.name for item in prefix.script_inputs) == ("data",)
-    prefix_graph = compile_replay_graph(
-        prefix,
-        external_inputs={"data": data},
-    )
-    xr.testing.assert_identical(execute_replay_graph(prefix_graph), data)
-
     start = reparsed._prefix_through_ref(_ProvenanceStepRef("start"))
     deleted = reparsed._replace_operation_ref(
         _ProvenanceStepRef("operation", operation_index=0),
         (),
     )
-    for source_only in (start, deleted):
+    for source_only in (prefix, start, deleted):
         assert source_only.active_name == "data"
         assert tuple(item.name for item in source_only.script_inputs) == ("data",)
-        graph = compile_replay_graph(source_only, external_inputs={"data": data})
-        xr.testing.assert_identical(execute_replay_graph(graph), data)
+        xr.testing.assert_identical(
+            replay_script_provenance(source_only, {"data": data}), data
+        )
 
     replaced = reparsed._replace_operation_ref(
         _ProvenanceStepRef("operation", operation_index=0),
-        (AverageOperation(dims=("y",)),),
+        (QSelAggregationOperation(dims=("y",)),),
     )
     assert tuple(item.name for item in replaced.script_inputs) == ("data",)
 
@@ -322,7 +322,7 @@ def test_saved_manager_concat_migrates_to_bound_operation() -> None:
     migrated = parse_tool_provenance_spec(original.model_dump(mode="json"))
     assert migrated is not None
     assert isinstance(migrated.operations[0], ConcatOperation)
-    assert isinstance(migrated.operations[1], AverageOperation)
+    assert migrated.operations[1] == QSelAggregationOperation(dims=("y",), func="mean")
     assert migrated.operations[0].group == group
     assert migrated.script_inputs == inputs
     assert migrated.primary_input == "right"
@@ -346,8 +346,7 @@ def test_saved_manager_concat_migrates_to_bound_operation() -> None:
         join="outer",
         combine_attrs="override",
     ).qsel.average("y")
-    graph = compile_replay_graph(migrated, external_inputs=arrays)
-    xr.testing.assert_identical(execute_replay_graph(graph), expected)
+    xr.testing.assert_identical(replay_script_provenance(migrated, arrays), expected)
     copied_code = emit_replay_code(
         compile_replay_graph(migrated, display=True), output_name="derived"
     )
@@ -494,7 +493,7 @@ def test_nested_saved_concat_uses_the_same_deserialize_boundary() -> None:
         script_inputs=(ScriptInput(name="left"), ScriptInput(name="right")),
     )
     outer = recipe(
-        ReplayStep(operation=AverageOperation(dims=("y",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("y",))),
         start_label="Average concat",
         active_name="averaged",
         primary_input="combined",
@@ -523,7 +522,7 @@ def test_bound_input_step_validates_its_slots_and_primary_input() -> None:
     with pytest.raises(ValueError, match="must match the operation input slots"):
         step.model_copy(update={"input_bindings": {}})
     with pytest.raises(ValueError, match="must match the operation input slots"):
-        step.model_copy(update={"operation": AverageOperation(dims=("x",))})
+        step.model_copy(update={"operation": QSelAggregationOperation(dims=("x",))})
     with pytest.raises(ValueError, match="must match the operation input slots"):
         ReplayStep.model_validate({"operation": operation, "input_bindings": None})
     with pytest.raises(TypeError, match="must be a mapping"):
@@ -633,7 +632,7 @@ def test_recipe_is_a_code_free_concrete_authoring_boundary() -> None:
     with pytest.raises(ValueError, match="require direct replay steps"):
         recipe(
             ReplayStep(
-                operation=AverageOperation(dims=("x",)),
+                operation=QSelAggregationOperation(dims=("x",)),
                 input_policy="current",
             ),
             start_label="Context-backed operation",
@@ -719,9 +718,9 @@ def test_compose_parent_into_concrete_recipe_primary_input(
     )
     assert primary.parsed_provenance_spec() == _file_spec(data_path)
     expected = erlab.analysis.transform.shift(data, shift_data, along="x")
-    rebuilt, _ = rebuild_script_provenance(composed)
+    rebuilt, _ = replay_with_inputs(composed)
     xr.testing.assert_identical(rebuilt, expected)
-    code = composed.derivation_code()
+    code = composed.display_code()
     assert code is not None
     namespace = _exec_generated_code(code)
     xr.testing.assert_identical(namespace["shifted"], expected)
@@ -790,7 +789,7 @@ def test_compose_concrete_recipe_with_concrete_descendants() -> None:
         {"data": data, "first_shift": first_shift},
     )
     xr.testing.assert_identical(processed_result, expected_processed)
-    processed_code = processed.derivation_code()
+    processed_code = processed.display_code()
     assert processed_code is not None
     processed_namespace = _exec_generated_code(
         processed_code,
@@ -799,7 +798,7 @@ def test_compose_concrete_recipe_with_concrete_descendants() -> None:
     xr.testing.assert_identical(processed_namespace["derived"], expected_processed)
 
     expected_nested = erlab.analysis.transform.shift(first, second_shift, along="x")
-    nested_code = nested.derivation_code()
+    nested_code = nested.display_code()
     assert nested_code is not None
     nested_namespace = _exec_generated_code(
         nested_code,
@@ -895,6 +894,51 @@ def _file_spec(path: pathlib.Path | str, *, selected_index: int = 0):
     )
 
 
+@pytest.mark.parametrize("path", ["file", "script", "rebuild", "inputs"])
+def test_replay_requires_only_the_native_evaluator(tmp_path, monkeypatch, path):
+    from erlab._provenance._graph import ProvenanceGraph
+
+    scan = xr.DataArray(np.arange(12.0).reshape(3, 4), dims=("x", "y"))
+    filename = tmp_path / "scan.nc"
+    scan.to_netcdf(filename)
+    source = _file_spec(filename)
+    item = ScriptInput(name="scan", provenance_spec=source)
+    reduction = script(
+        QSelAggregationOperation(dims=("x",)),
+        start_label="Average scan",
+        primary_input="scan",
+        active_name="averaged",
+        script_inputs=(item,),
+    )
+
+    def run():
+        if path == "file":
+            return replay_file_provenance(source)
+        if path == "script":
+            return replay_script_provenance(reduction, {"scan": scan})
+        if path == "rebuild":
+            return replay_with_inputs(reduction)[0]
+        return resolve_script_inputs((item,))[0]["scan"]
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("The notebook renderer was used to execute a calculation")
+
+    monkeypatch.setattr(ReplayGraph, "__init__", unavailable)
+    monkeypatch.setattr(_replay, "_operation_replay_code", unavailable)
+    monkeypatch.setattr(_replay, "emit_replay_code", unavailable)
+    expected = scan if path in ("file", "inputs") else scan.mean("x")
+    xr.testing.assert_identical(run(), expected)
+
+    class Stopped(RuntimeError):
+        pass
+
+    with (
+        patch.object(ProvenanceGraph, "_evaluate_steps", side_effect=Stopped),
+        pytest.raises(Stopped),
+    ):
+        run()
+
+
 def test_script_compiler_assigns_final_output_after_pending_seed() -> None:
     data = xr.DataArray(
         np.arange(3.0)[None, :],
@@ -945,14 +989,6 @@ def _polarization_source(path: pathlib.Path) -> xr.DataArray:
     )
     source.to_netcdf(path)
     return source
-
-
-def _assert_dense_replay_temps(code: str) -> None:
-    temp_ids = sorted(
-        {int(value) for value in re.findall(r"_itool_replay_(\d+)", code)}
-    )
-    if temp_ids:
-        assert temp_ids == list(range(temp_ids[-1] + 1))
 
 
 def test_replay_graph_low_level_validation_helpers() -> None:
@@ -1130,7 +1166,7 @@ class Child(Base, metaclass=data_5):
     with pytest.raises(ReplayGraphError, match="no replay code"):
         _validate_script_provenance(
             script(
-                AverageOperation(dims=("x",)),
+                QSelAggregationOperation(dims=("x",)),
                 start_label="Run script",
                 active_name="derived",
             )
@@ -1188,7 +1224,7 @@ class Child(Base, metaclass=data_5):
                 replay_stages=(
                     ReplayStage(
                         source_kind="full_data",
-                        operations=(AverageOperation(dims=("x",)),),
+                        operations=(QSelAggregationOperation(dims=("x",)),),
                     ),
                 ),
             )
@@ -1250,6 +1286,61 @@ def test_replay_graph_removes_only_unused_simple_seed_aliases(alias: str) -> Non
     )
 
 
+def test_notebook_reuses_import_for_a_python_step(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray([-2.0, 1.0, 4.0], dims="x")
+    scan.to_netcdf(path)
+    spec = compose_full_provenance(
+        _file_spec(path),
+        full_data(
+            PythonOperation(
+                code="import xarray as xr\nresult = xr.where(data < 0, 0, data)"
+            )
+        ),
+    )
+    assert spec is not None
+    code = typing.cast("str", spec.display_code())
+    result = _exec_generated_code(code)
+    xr.testing.assert_identical(result["derived"], xr.where(scan < 0, 0, scan))
+    assert code.count("import xarray as xr") == 1
+    assert not any(isinstance(stmt, ast.FunctionDef) for stmt in ast.parse(code).body)
+
+
+def test_notebook_inspection_does_not_need_a_working_array():
+    scan = xr.DataArray([1.0, -2.0], dims="x")
+    spec = script(
+        ScriptCodeOperation(
+            label="Inspect scan",
+            code="print(corrected.shape)\ncorrected = (-corrected).clip(min=0)",
+        ),
+        start_label="Correct scan",
+        seed_code="corrected = data",
+        active_name="corrected",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+    code = typing.cast("str", spec.display_code())
+    shapes = []
+    copied = _exec_generated_code(code, {"data": scan, "print": shapes.append})
+    xr.testing.assert_identical(copied["corrected"], (-scan).clip(min=0))
+    assert shapes == [scan.shape]
+    assert ".copy(" not in code
+    assert sum(isinstance(stmt, ast.Assign) for stmt in ast.parse(code).body) == 1
+
+
+def test_notebook_function_reads_current_output_before_reassignment() -> None:
+    scan = xr.DataArray([1.0, 3.0], dims="x")
+    scope = _selected_script_scope(
+        "def background():\n    return corrected.mean()\n"
+        "corrected = data\ncorrected = corrected - background()",
+        "data",
+        "corrected",
+        {},
+    )
+    code = selected_provenance_code((scope,))
+    copied = _exec_generated_code(code, {"data": scan, "corrected": scan + 10})
+    xr.testing.assert_identical(copied["corrected"], scan - scan.mean())
+
+
 def test_replay_graph_preserves_annotated_seed_alias() -> None:
     data = xr.DataArray([1.0, 2.0], dims="x")
     spec = script(
@@ -1290,6 +1381,186 @@ def test_replay_graph_omits_trivial_imports_for_one_framework_step() -> None:
     assert "import xarray" not in code
     assert "result = data" not in code
     xr.testing.assert_identical(namespace["result"], data)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_replay_filters_preserve_spacing_and_settings(chunked) -> None:
+    source = xr.DataArray(
+        np.arange(96, dtype=np.float32).reshape(12, 8) ** 2 + 1,
+        dims=("angle", "energy"),
+        coords={
+            "angle": np.arange(12.0, 0.0, -1.0) * 0.25,
+            "energy": np.arange(8) * 0.1,
+            "monitor": ("energy", np.arange(8) + 1),
+        },
+        name="intensity",
+        attrs={"units": "counts"},
+    )
+    if chunked:
+        source = source.chunk({"angle": 6, "energy": 4})
+    sigma = {"angle": 0.3123456789012345}
+    spec = script(
+        GaussianFilterOperation(sigma=sigma),
+        BoxcarFilterOperation(size={"energy": 4}, mode="constant", cval=-0.5),
+        NormalizeOperation(dims=("energy",), mode="minmax", denominator_rtol=1e-8),
+        start_label="Filter data",
+        active_name="filtered",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    result = replay_script_provenance(restored, {"scan": source})
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="filtered"
+    )
+    copied = _exec_generated_code(code, {"scan": source})["filtered"]
+    assert code.count("import erlab.analysis as era") == 1
+    smoothed = erlab.analysis.image.gaussian_filter(source, sigma=sigma)
+    averaged = erlab.analysis.image.boxcar_filter(
+        smoothed, size={"energy": 4}, mode="constant", cval=-0.5
+    )
+    expected = erlab.analysis.transform.normalize(
+        averaged, ("energy",), mode="minmax", denominator_rtol=1e-8
+    )
+    for array in (result, copied):
+        assert array.chunks == expected.chunks
+        assert array.dtype == expected.dtype
+        xr.testing.assert_identical(array, expected)
+        assert tuple(array.coords) == tuple(expected.coords)
+
+
+def test_replay_selection_keeps_order_and_exact_bounds() -> None:
+    stop = float(np.nextafter(0.3, 0.0))
+    source = xr.DataArray(
+        np.arange(60.0).reshape(3, 4, 5),
+        dims=("angle", "energy", "hv"),
+        coords={
+            "angle": [1.0, 2.5, 4.0],
+            "energy": [0.0, 0.1, stop, 0.3],
+            "hv": [24.0, 23.0, 22.0, 21.0, 20.0],
+            "monitor": ("hv", [1.0, 2.0, 3.0, 4.0, 5.0]),
+        },
+        name="intensity",
+        attrs={"units": "counts"},
+    )
+    spec = script(
+        IselOperation(kwargs={"angle": slice(None, None, -1)}),
+        SelOperation(kwargs={"energy": slice(0.1, stop)}),
+        QSelOperation(kwargs={"hv": 23.0, "hv_width": 2.0}),
+        start_label="Select Data",
+        active_name="selected",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    result = replay_script_provenance(restored, {"scan": source})
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="selected"
+    )
+    copied = _exec_generated_code(code, {"scan": source})["selected"]
+    assert code.index(".isel(") < code.index(".sel(") < code.index(".qsel(")
+    expected = source.isel(
+        angle=slice(None, None, -1), energy=slice(1, 3), hv=slice(0, 3)
+    ).qsel.mean("hv")
+    for array in (result, copied):
+        xr.testing.assert_identical(array, expected)
+        assert tuple(array.coords) == tuple(expected.coords)
+
+
+@pytest.mark.parametrize("continued", [False, True])
+def test_uniform_interpolation_respects_script_output_and_intermediate(
+    continued,
+) -> None:
+    data = xr.DataArray([1.0, 5.0, 2.0], dims="x", coords={"x": [3.0, 0.0, 1.0]})
+    expected = data.interp(x=np.linspace(3, 1, 5))
+    operations = [UniformInterpolationOperation(sizes={"x": 5})]
+    if continued:
+        operations.append(
+            ScriptCodeOperation(
+                label="Offset", code="interpolated = processed_data + 1"
+            )
+        )
+        expected = expected + 1
+    spec = script(
+        *operations,
+        start_label="Interpolate",
+        active_name="interpolated",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    saved = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    inputs = {"scan": data}
+    if continued:
+        with pytest.raises(TypeError, match="not trusted"):
+            replay_script_provenance(saved, inputs)
+    xr.testing.assert_identical(
+        replay_script_provenance(saved, inputs, authorize=_authorize_execution),
+        expected,
+    )
+    code = emit_replay_code(
+        compile_replay_graph(saved, display=True), output_name="interpolated"
+    )
+    copied = _exec_generated_code(code, {"scan": data, "era": erlab.analysis})
+    xr.testing.assert_identical(copied["interpolated"], expected)
+
+
+def test_replay_coordinate_edits_preserve_order_and_calibration() -> None:
+    source = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("angle", "eV"),
+        coords={
+            "sample": "A",
+            "eV": ("eV", [0.0, 1.0, 2.0], {"units": "eV"}),
+            "angle": [1, 2],
+            "hv": 21.5,
+        },
+        name="intensity",
+    )
+    original = source.copy(deep=True)
+    spec = script(
+        AssignCoordsOperation(coord_name="eV", values=[20.0, 20.5, 21.25]),
+        AffineCoordOperation(
+            coord_name="eV",
+            scale=1.0,
+            offset=0.25,
+            offset_coord="hv",
+            offset_coord_sign=-1,
+        ),
+        AssignScalarCoordOperation(coord_name="temperature", value=12.5, add_only=True),
+        AssignCoord1DOperation(
+            coord_name="channel", dim="angle", values=[2, 4], add_only=True
+        ),
+        DropScalarCoordsOperation(names=("hv",)),
+        start_label="Calibrate scan",
+        active_name="edited",
+        script_inputs=(ScriptInput(name="scan"),),
+        primary_input="scan",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    assert restored == spec
+    result = replay_script_provenance(restored, {"scan": source})
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="edited"
+    )
+    namespace = _exec_generated_code(code, {"scan": source})
+    assert code.count("import erlab.analysis as era") == 1
+    expected = xr.DataArray(
+        original.values,
+        dims=original.dims,
+        coords={
+            "sample": "A",
+            "eV": ("eV", [-1.25, -0.75, 0.0], {"units": "eV"}),
+            "angle": [1, 2],
+            "temperature": 12.5,
+            "channel": ("angle", [2, 4]),
+        },
+        name=original.name,
+    )
+    for array in (result, namespace["edited"]):
+        xr.testing.assert_identical(array, expected)
+        assert tuple(array.coords) == tuple(expected.coords)
+        assert array.channel.dtype == expected.channel.dtype
+    xr.testing.assert_identical(source, original)
 
 
 def test_replay_graph_imports_framework_once_for_composed_display_code() -> None:
@@ -1412,18 +1683,15 @@ def test_replay_graph_script_context_binding_error_paths() -> None:
             {"operation_index": 0, "names": ["derived"]},
         ],
     )
-    rebound_graph = compile_replay_graph(
-        rebound_input,
-        external_inputs={"data_0": data},
-        trusted_user_code=True,
-    )
     rebound_display_graph = compile_replay_graph(
         rebound_input,
         display=True,
         external_inputs={"data_0": data},
     )
     xr.testing.assert_identical(
-        execute_replay_graph(rebound_graph, authorize=_authorize_execution),
+        replay_script_provenance(
+            rebound_input, {"data_0": data}, authorize=_authorize_execution
+        ),
         data + 1,
     )
     assert rebound_display_graph.output_key is not None
@@ -1440,19 +1708,15 @@ def test_replay_graph_script_context_binding_error_paths() -> None:
             ),
         ),
     )
-    active_graph = compile_replay_graph(
-        active_relay,
-        external_inputs={"data": data},
-        trusted_user_code=True,
-    )
-
     xr.testing.assert_identical(
-        execute_replay_graph(active_graph, authorize=_authorize_execution),
+        replay_script_provenance(
+            active_relay, {"data": data}, authorize=_authorize_execution
+        ),
         data,
     )
 
 
-def test_replay_graph_manual_error_and_cache_paths() -> None:
+def test_replay_code_rejects_unrenderable_nodes() -> None:
     data = xr.DataArray(np.arange(3.0), dims=("x",))
 
     graph = ReplayGraph()
@@ -1460,196 +1724,183 @@ def test_replay_graph_manual_error_and_cache_paths() -> None:
     graph.output_key = live_key
     with pytest.raises(ReplayGraphError, match="Live inputs"):
         emit_replay_code(graph)
-    xr.testing.assert_identical(
-        execute_replay_graph(graph, cache={live_key: data + 1.0}),
-        data + 1.0,
-    )
-    replayed = execute_replay_graph(graph)
-    xr.testing.assert_identical(replayed, data)
-    assert not np.shares_memory(replayed.data, data.data)
-
-    relay_graph = ReplayGraph()
-    relay_live_key = relay_graph.add_node("live", "live_input", payload={"data": data})
-    relay_key = relay_graph.add_node("relay", "relay", parents=(relay_live_key,))
-    relay_graph.output_key = relay_key
-    xr.testing.assert_identical(execute_replay_graph(relay_graph), data)
-
-    for load_code, message in (
-        ("derived =", "not valid Python"),
-        ("other = xr.DataArray([1.0], dims=('x',))", "does not assign"),
-    ):
-        file_graph = ReplayGraph()
-        file_key = file_graph.add_node(
-            f"file-{message}",
-            "file_load",
-            payload={
-                "active_name": "derived",
-                "load_code": load_code,
-                "load_source": None,
-            },
-        )
-        file_graph.output_key = file_key
-        with pytest.raises(ReplayGraphError, match=message):
-            emit_replay_code(file_graph)
-
-    for codes, message in (
-        (("other = xr.DataArray([1.0], dims=('x',))",), "did not create"),
-        (("derived = 1",), "did not produce"),
-    ):
-        script_graph = ReplayGraph(trusted_user_code=True)
-        script_key = script_graph.add_node(
-            f"script-{message}",
-            "script",
-            payload={
-                "bindings": (),
-                "codes": codes,
-                "active_name": "derived",
-                "external_names": ((),),
-                "hoist_imports": (False,),
-                "uses_implicit_framework_imports": (False,),
-            },
-        )
-        script_graph.output_key = script_key
-        with pytest.raises(ReplayGraphError, match=message):
-            execute_replay_graph(script_graph, authorize=_authorize_execution)
-
     unknown_graph = ReplayGraph()
     unknown_key = unknown_graph.add_node("unknown", "unknown")
     unknown_graph.output_key = unknown_key
     with pytest.raises(ReplayGraphError, match="Unknown replay"):
         emit_replay_code(unknown_graph)
-    with pytest.raises(ReplayGraphError, match="Unknown replay"):
-        execute_replay_graph(unknown_graph)
 
     empty_graph = ReplayGraph()
     with pytest.raises(ReplayGraphError, match="no output"):
         emit_replay_code(empty_graph, output_name="derived")
-    with pytest.raises(ReplayGraphError, match="no output"):
-        execute_replay_graph(empty_graph)
 
 
-@pytest.mark.parametrize("cached", [False, True])
-def test_replay_releases_consumed_intermediates(cached: bool) -> None:
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("if False:\n    derived = xr.DataArray([1.0])", "did not create"),
+        ("derived = 1", "did not produce"),
+    ],
+)
+def test_replay_requires_an_array_output(code, message):
+    spec = script(start_label="Run script", seed_code=code, active_name="derived")
+    with pytest.raises(TypeError, match=message):
+        replay_script_provenance(spec, {}, authorize=_authorize_execution)
+
+
+@pytest.mark.parametrize(
+    ("cached", "python_input"), [(False, False), (True, False), (False, True)]
+)
+def test_replay_releases_consumed_intermediates(
+    tmp_path, monkeypatch, cached, python_input
+):
     source = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
+    path = tmp_path / "scan.nc"
+    source.to_netcdf(path)
     operation = GaussianFilterOperation(sigma={"x": 1.0})
-    graph = ReplayGraph()
-    parent = graph.add_node("source", "live_input", payload={"data": source})
-    for index in range(4):
-        parent = graph.add_node(
-            f"filter-{index}",
-            "operation",
-            parents=(parent,),
-            payload={"operation": operation},
-        )
-    graph.output_key = parent
-    intermediates: list[weakref.ReferenceType] = []
+    spec = script(
+        *([operation] * 4),
+        start_label="Smooth scan",
+        seed_code="derived = data + 1.0" if python_input else None,
+        active_name="derived",
+        script_inputs=(ScriptInput(name="data", provenance_spec=_file_spec(path)),),
+        primary_input=None if python_input else "data",
+    )
+    apply = _records.apply_operation
+    inputs = []
 
-    def observe(key: str, data: xr.DataArray) -> None:
-        if key.startswith("filter-"):
-            intermediates.append(weakref.ref(data.data))
-            if len(intermediates) > 2:
-                gc.collect()
-                assert (intermediates[-3]() is not None) == cached
+    def observe(op, data, **kwargs):
+        inputs.append(weakref.ref(data.data))
+        if len(inputs) > 1:
+            gc.collect()
+            assert (inputs[-2]() is not None) == cached
+        return apply(op, data, **kwargs)
 
+    monkeypatch.setattr(_records, "apply_operation", observe)
     cache = {} if cached else None
-    result = execute_replay_graph(graph, cache=cache, _on_value=observe)
-    expected = source
+    result = _execution._replay(spec, cache=cache, authorize=_authorize_execution)
+    assert len(inputs) == 4
+    expected = source + 1.0 if python_input else source
     for _ in range(4):
         expected = operation.apply(expected)
     xr.testing.assert_identical(result, expected)
-    if cache is not None:
-        assert set(cache) == {node.key for node in graph.nodes}
+    if cached:
+        again = _execution._replay(spec, cache=cache)
+        xr.testing.assert_identical(again, expected)
+        assert len(inputs) == 4
 
 
-def test_replay_keeps_shared_parent_until_last_consumer() -> None:
+def test_replay_keeps_shared_parent_until_last_consumer(tmp_path, monkeypatch):
+    from erlab._provenance._operations import ArithmeticOperation
+
     source = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
-    operation = GaussianFilterOperation(sigma={"x": 1.0})
-    graph = ReplayGraph()
-    source_key = graph.add_node("source", "live_input", payload={"data": source})
-    first = graph.add_node(
-        "first", "operation", parents=(source_key,), payload={"operation": operation}
-    )
-    graph.add_node("first-reader", "relay", parents=(first,))
-    graph.output_key = graph.add_node(
-        "second-reader", "operation", parents=(first,), payload={"operation": operation}
-    )
-    shared: weakref.ReferenceType | None = None
-
-    def observe(key: str, data: xr.DataArray) -> None:
-        nonlocal shared
-        if key == "first":
-            shared = weakref.ref(data.data)
-        elif key == "first-reader":
-            assert shared is not None
-            assert shared() is not None
-
-    result = execute_replay_graph(graph, _on_value=observe)
-    xr.testing.assert_identical(result, operation.apply(operation.apply(source)))
-    gc.collect()
-    assert shared is not None
-    assert shared() is None
-
-
-def test_replay_releases_script_namespace_after_consumption() -> None:
-    source = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
-    operation = GaussianFilterOperation(sigma={"x": 1.0})
-    graph = ReplayGraph(trusted_user_code=True)
-    source_key = graph.add_node("source", "live_input", payload={"data": source})
-    parent = graph.add_node(
-        "calculation",
-        "script",
-        parents=(source_key,),
-        cacheable=False,
-        payload={
-            "bindings": (("data", source_key),),
-            "codes": ("derived = data + 1.0",),
-            "active_name": "derived",
-            "external_names": ((),),
-            "hoist_imports": (False,),
-            "uses_implicit_framework_imports": (False,),
-        },
-    )
-    script_key = parent
-    for index in range(2):
-        parent = graph.add_node(
-            f"filter-{index}",
-            "operation",
-            parents=(parent,),
-            payload={"operation": operation},
+    path = tmp_path / "scan.nc"
+    source.to_netcdf(path)
+    smooth = GaussianFilterOperation(sigma={"x": 1.0})
+    filtered = compose_full_provenance(_file_spec(path), full_data(smooth))
+    branches = tuple(
+        ScriptInput(
+            name=name,
+            provenance_spec=compose_full_provenance(
+                filtered, full_data(ArithmeticOperation.from_scalar(symbol, 1.0))
+            ),
         )
-    graph.output_key = parent
-    script_values: weakref.ReferenceType | None = None
-
-    def observe(key: str, data: xr.DataArray) -> None:
-        nonlocal script_values
-        if key == script_key:
-            script_values = weakref.ref(data.data)
-        elif key == "filter-1":
-            gc.collect()
-            assert script_values is not None
-            assert script_values() is None
-
-    result = execute_replay_graph(
-        graph, authorize=_authorize_execution, _on_value=observe
+        for name, symbol in (("left", "+"), ("right", "-"))
     )
-    xr.testing.assert_identical(result, operation.apply(operation.apply(source + 1.0)))
+    combine = ArithmeticOperation(symbol="+")
+    spec = recipe(
+        ReplayStep(operation=combine, input_bindings={"other": "right"}),
+        start_label="Sum scans",
+        active_name="total",
+        primary_input="left",
+        script_inputs=branches,
+    )
+
+    apply = _records.apply_operation
+    shared = None
+    consumers = 0
+
+    def observe(op, data, **kwargs):
+        nonlocal shared, consumers
+        if op == smooth:
+            assert shared is None
+            result = apply(op, data, **kwargs)
+            shared = weakref.ref(result.data)
+            return result
+        assert shared is not None
+        if op == combine:
+            gc.collect()
+            assert shared() is None
+        else:
+            assert np.shares_memory(shared(), data.data)
+            consumers += 1
+        return apply(op, data, **kwargs)
+
+    monkeypatch.setattr(_records, "apply_operation", observe)
+    result = replay_script_provenance(spec, {})
+    assert consumers == 2
+    expected = smooth.apply(source)
+    xr.testing.assert_identical(result, (expected + 1.0) + (expected - 1.0))
 
 
-@pytest.mark.parametrize("cached", [False, True])
-def test_replay_identity_output_isolates_live_and_cached_values(cached: bool) -> None:
+def test_replay_identity_output_isolates_live_and_cached_values(tmp_path) -> None:
     source = xr.DataArray(np.arange(6.0), dims="x")
     original = source.copy(deep=True)
-    graph = ReplayGraph()
-    source_key = graph.add_node("source", "live_input", payload={"data": source})
-    graph.output_key = graph.add_node("output", "relay", parents=(source_key,))
-    cache = {source_key: source + 1.0} if cached else None
-    expected = source + 1.0 if cached else source
-    result = execute_replay_graph(graph, cache=cache)
-    xr.testing.assert_identical(result, expected)
+    spec = script(
+        start_label="Use input",
+        active_name="data",
+        script_inputs=(ScriptInput(name="data"),),
+        primary_input="data",
+    )
+    result = replay_script_provenance(spec, {"data": source})
     result.values[:] = -1.0
     xr.testing.assert_identical(source, original)
-    if cache is not None:
-        xr.testing.assert_identical(cache[source_key], original + 1.0)
+
+    path = tmp_path / "scan.nc"
+    source.to_netcdf(path)
+    loaded = _file_spec(path)
+    cache = {}
+    for _ in range(2):
+        result = replay_file_provenance(loaded, cache=cache)
+        xr.testing.assert_identical(result, original)
+        result.values[:] = -1.0
+        assert cache
+        assert all(
+            not np.shares_memory(value.data, result.data) for value in cache.values()
+        )
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_replay_selection_isolates_coordinates_and_metadata(chunked) -> None:
+    import dask
+
+    source = xr.DataArray(
+        np.arange(12.0).reshape(3, 4),
+        dims=("x", "y"),
+        attrs={"settings": {"exposure": 12}},
+    )
+    if chunked:
+        source = source.chunk({"x": 1})
+    source = source.assign_coords(photon_energy=("y", [75.0, 78.0, 81.0, 84.0]))
+    original = source.copy(deep=True)
+    spec = script(
+        IselOperation(kwargs={"x": [0, 2]}),
+        start_label="Select channels",
+        active_name="data",
+        primary_input="data",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+
+    def unexpected_compute(*_args, **_kwargs):
+        pytest.fail("Replay computed a lazy input")
+
+    with dask.config.set(scheduler=unexpected_compute):
+        result = replay_script_provenance(spec, {"data": source})
+    assert (result.chunks is not None) == chunked
+    xr.testing.assert_identical(result, original.isel(x=[0, 2]))
+    result["photon_energy"].values[0] = 100.0
+    result.attrs["settings"]["exposure"] = 99
+    xr.testing.assert_identical(source, original)
 
 
 @pytest.mark.parametrize("input_role", ["raw", "selected", "resolved"])
@@ -1666,7 +1917,7 @@ def test_rebuild_recipe_does_not_copy_unused_resolved_inputs(
     live = source_spec.apply(source) if input_role == "resolved" else source
     expected = source if input_role == "raw" else source_spec.apply(source)
     spec = recipe(
-        ReplayStep(operation=AverageOperation(dims=("x",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
         start_label="Average input",
         active_name="averaged",
         script_inputs=(owner,),
@@ -1681,7 +1932,7 @@ def test_rebuild_recipe_does_not_copy_unused_resolved_inputs(
         return copy(data, deep=deep, **kwargs)
 
     monkeypatch.setattr(xr.DataArray, "copy", record_copy)
-    result, _rebuilt = rebuild_script_provenance(
+    result, _rebuilt = replay_with_inputs(
         spec,
         live_input_resolver=lambda item: ResolvedReplayInput(
             live, item, "resolved" if input_role == "resolved" else "raw"
@@ -1692,12 +1943,23 @@ def test_rebuild_recipe_does_not_copy_unused_resolved_inputs(
 
 
 def test_rebuild_named_inputs_keep_independent_values() -> None:
-    source = xr.DataArray(np.arange(6.0), dims="x")
+    copies = []
+
+    class Signal(np.ndarray):
+        def __deepcopy__(self, memo):
+            return self.copy()
+
+        def copy(self, *args, **kwargs):
+            copies.append(self.nbytes)
+            return super().copy(*args, **kwargs)
+
+    source = xr.DataArray(np.arange(6.0).view(Signal), dims="x")
     owners = tuple(ScriptInput(name=name, node_uid=name) for name in ("left", "right"))
-    resolved, _rebuilt = rebuild_script_inputs(
+    resolved, _rebuilt = resolve_script_inputs(
         owners,
         live_input_resolver=lambda item: ResolvedReplayInput(source, item),
     )
+    assert copies == [source.nbytes, source.nbytes]
     assert not np.shares_memory(resolved["left"].data, source.data)
     assert not np.shares_memory(resolved["left"].data, resolved["right"].data)
     resolved["left"].values[:] = -1.0
@@ -1705,18 +1967,18 @@ def test_rebuild_named_inputs_keep_independent_values() -> None:
 
 
 def test_canonical_replay_keys_stay_bounded_for_long_chains() -> None:
-    first = _graph._canonical_key("source", {"left": 1, "right": 2})
-    reordered = _graph._canonical_key("source", {"right": 2, "left": 1})
+    first = _replay._canonical_key("source", {"left": 1, "right": 2})
+    reordered = _replay._canonical_key("source", {"right": 2, "left": 1})
 
     assert first == reordered
     assert first.startswith("canonical-sha256:")
     assert len(first) == 81
-    assert first != _graph._canonical_key("other", {"left": 1, "right": 2})
+    assert first != _replay._canonical_key("other", {"left": 1, "right": 2})
 
     keys: list[str] = []
     parent = first
     for index in range(256):
-        parent = _graph._canonical_key(
+        parent = _replay._canonical_key(
             "operation",
             {
                 "context": parent,
@@ -1730,10 +1992,10 @@ def test_canonical_replay_keys_stay_bounded_for_long_chains() -> None:
     assert {len(key) for key in keys} == {81}
 
 
-def test_replay_graph_partial_capability_reuses_cached_numeric_data() -> None:
-    data = xr.DataArray(np.arange(3.0), dims=("x",))
-    graph = ReplayGraph()
-    input_key = graph.add_node("input", "live_input", payload={"data": data})
+def test_replay_partial_capability_reuses_cached_numeric_data(tmp_path) -> None:
+    path = tmp_path / "scan.nc"
+    data = xr.DataArray([1.0, 3.0, 5.0], coords={"x": [0.0, 1.0, 2.0]})
+    data.to_netcdf(path)
     external_operation = ModelFitOperation(
         fit_dim="x",
         model="PolynomialModel",
@@ -1742,51 +2004,29 @@ def test_replay_graph_partial_capability_reuses_cached_numeric_data() -> None:
         method="least_squares",
         parameter="c1",
     )
-    external_key = graph.add_node(
-        "external-expression",
-        "operation",
-        parents=(input_key,),
-        payload={"operation": external_operation},
+    fitted = compose_full_provenance(_file_spec(path), full_data(external_operation))
+    spec = script(
+        ScriptCodeOperation(label="Offset", code="derived = cached + 1"),
+        start_label="Use fit",
+        active_name="derived",
+        script_inputs=(ScriptInput(name="cached", provenance_spec=fitted),),
     )
-    local_key = graph.add_node(
-        "local-script",
-        "script",
-        parents=(external_key,),
-        cacheable=False,
-        payload={
-            "active_name": "derived",
-            "bindings": (("cached", external_key),),
-            "codes": ("derived = cached + 1",),
-            "document_codes": ("derived = cached + 1",),
-            "external_names": ((),),
-            "hoist_imports": (False,),
-            "uses_implicit_framework_imports": (False,),
-        },
-    )
-    graph.output_key = local_key
-    entries = provenance_replay_graph_code_trust_entries(
-        graph,
-        location_prefix="runtime",
-    )
+    entries = provenance_code_trust_entries(spec, location_prefix="runtime")
     local_entries = tuple(
         entry for entry in entries if entry.feature == "erlab.provenance.script-code"
     )
-    _trust, partial_capability = issue_execution_capability(
-        new_document_trust(),
-        local_entries,
-    )
-    assert partial_capability is not None
-
+    partial_capability = _authorize_execution(local_entries)
+    cache = {}
     with pytest.raises(ReplayGraphError, match="not trusted"):
-        execute_replay_graph(graph, authorization=partial_capability)
+        _execution._replay(spec, authorization=partial_capability)
 
+    result = _execution._replay(spec, cache=cache, authorize=_authorize_execution)
+    np.testing.assert_allclose(result, 3.0)
+    with pytest.raises(ReplayGraphError, match="not trusted"):
+        _execution._replay(spec, cache=cache)
     xr.testing.assert_identical(
-        execute_replay_graph(
-            graph,
-            cache={external_key: data + 1},
-            authorization=partial_capability,
-        ),
-        data + 2,
+        _execution._replay(spec, cache=cache, authorization=partial_capability),
+        result,
     )
 
 
@@ -1826,7 +2066,7 @@ def test_script_input_parsing_validates_boundary_values() -> None:
     assert rebase_script_inputs_node_uids(script_inputs, {}) == script_inputs
 
 
-def test_rebuild_script_inputs_controls_recorded_fallback(
+def test_resolve_script_inputs_controls_recorded_fallback(
     tmp_path: pathlib.Path,
 ) -> None:
     data = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
@@ -1845,13 +2085,13 @@ def test_rebuild_script_inputs_controls_recorded_fallback(
     expected = source_spec.apply(data)
 
     with pytest.raises(ReplayGraphError, match="not available in this Manager"):
-        rebuild_script_inputs(
+        resolve_script_inputs(
             (script_input,),
             live_input_resolver=lambda _input: None,
             allow_recorded=False,
         )
 
-    resolved, refreshed = rebuild_script_inputs(
+    resolved, refreshed = resolve_script_inputs(
         (script_input,),
         live_input_resolver=lambda _input: None,
         authorize=lambda *_args: pytest.fail(
@@ -1870,7 +2110,7 @@ def test_rebuild_script_inputs_controls_recorded_fallback(
         script_inputs=(script_input,),
     )
     xr.testing.assert_identical(
-        execute_replay_graph(compile_replay_graph(fallback_spec)),
+        replay_script_provenance(fallback_spec, {}),
         expected,
     )
     code = emit_replay_code(
@@ -1895,7 +2135,7 @@ def test_rebuild_script_inputs_controls_recorded_fallback(
         expected,
     )
 
-    resolved, refreshed = rebuild_script_inputs(
+    resolved, refreshed = resolve_script_inputs(
         (script_input,),
         live_input_resolver=lambda item: ResolvedReplayInput(expected, item),
         authorize=lambda *_args: pytest.fail(
@@ -1906,7 +2146,7 @@ def test_rebuild_script_inputs_controls_recorded_fallback(
     assert refreshed == (script_input,)
 
     with pytest.raises(ReplayGraphError, match="Duplicate named provenance input"):
-        rebuild_script_inputs(
+        resolve_script_inputs(
             (script_input, script_input),
             live_input_resolver=lambda _item: pytest.fail(
                 "duplicate names must fail before resolution"
@@ -1918,7 +2158,7 @@ def test_rebuild_script_inputs_controls_recorded_fallback(
         (full_data(), "does not contain reloadable script or file provenance"),
     ):
         with pytest.raises(ReplayGraphError, match=message):
-            rebuild_script_inputs(
+            resolve_script_inputs(
                 (
                     ScriptInput(
                         name="detached",
@@ -1937,7 +2177,7 @@ def test_rebuild_script_inputs_controls_recorded_fallback(
     ],
     ids=("data-role", "node-uid"),
 )
-def test_rebuild_script_provenance_cache_separates_live_inputs(
+def test_replay_with_inputs_cache_separates_live_inputs(
     left_uid,
     left_role,
     right_uid,
@@ -1952,7 +2192,7 @@ def test_rebuild_script_provenance_cache_separates_live_inputs(
 
     def nested(node_uid, data_role):
         return script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Average input",
             active_name="data_0",
             script_inputs=(
@@ -1988,7 +2228,7 @@ def test_rebuild_script_provenance_cache_separates_live_inputs(
         data = data_by_ref.get((script_input.node_uid, script_input.data_role))
         return None if data is None else ResolvedReplayInput(data, script_input)
 
-    result, _ = rebuild_script_provenance(
+    result, _ = replay_with_inputs(
         spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -2004,7 +2244,7 @@ def test_rebuild_cache_separates_live_input_source_transforms() -> None:
     def nested(start: int) -> ToolProvenanceSpec:
         source_spec = selection(IselOperation(kwargs={"x": slice(start, start + 2)}))
         return script(
-            AverageOperation(dims=("y",)),
+            QSelAggregationOperation(dims=("y",)),
             start_label="Average selected input",
             active_name="data",
             script_inputs=(
@@ -2035,7 +2275,7 @@ def test_rebuild_cache_separates_live_input_source_transforms() -> None:
             return None
         return ResolvedReplayInput(source, script_input)
 
-    result, _ = rebuild_script_provenance(
+    result, _ = replay_with_inputs(
         spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -2060,7 +2300,7 @@ def test_replay_cache_uses_resolved_live_input_snapshot() -> None:
         node_uid="shared-node",
     )
     spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Average input",
         active_name="data_0",
         script_inputs=(live_input,),
@@ -2071,11 +2311,11 @@ def test_replay_cache_uses_resolved_live_input_snapshot() -> None:
         resolved_input = live_input.model_copy(
             update={"node_snapshot_token": str(id(data))}
         )
-        graph = compile_replay_graph(
+        return _execution._replay(
             spec,
             live_input_resolver=lambda _item: ResolvedReplayInput(data, resolved_input),
+            cache=replay_cache,
         )
-        return execute_replay_graph(graph, cache=replay_cache)
 
     xr.testing.assert_identical(execute_with(source), source.mean("x"))
     xr.testing.assert_identical(execute_with(displayed), displayed.mean("x"))
@@ -2088,16 +2328,17 @@ def test_replay_cache_separates_anonymous_external_inputs() -> None:
 
     for script_inputs in ((), (ScriptInput(name="data"),)):
         spec = script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Average input",
             seed_code="result = data",
             active_name="result",
             script_inputs=script_inputs,
         )
         for data in (source, displayed):
-            graph = compile_replay_graph(spec, external_inputs={"data": data})
             xr.testing.assert_identical(
-                execute_replay_graph(graph, cache=replay_cache),
+                _execution._replay(
+                    spec, external_inputs={"data": data}, cache=replay_cache
+                ),
                 data.mean("x"),
             )
 
@@ -2513,6 +2754,35 @@ def test_display_graph_keeps_explicit_input_mutation() -> None:
     assert ".copy(" not in code
 
 
+@pytest.mark.parametrize("inline", [False, True], ids=["seed", "inline"])
+@pytest.mark.parametrize(
+    ("view", "column"), [("corrected.values", slice(None)), ("corrected.isel(y=0)", 0)]
+)
+def test_notebook_keeps_updates_through_alias_views(view, column, inline) -> None:
+    source = xr.DataArray(np.arange(6.0).reshape(2, 3), dims=("x", "y"))
+    seed = "corrected = data"
+    code = f"values = {view}\nvalues[:] += 1\ncorrected = 2 * corrected - data"
+    spec = script(
+        ScriptCodeOperation(
+            label="Subtract input", code=f"{seed}\n{code}" if inline else code
+        ),
+        start_label="Correct scan",
+        seed_code=None if inline else seed,
+        active_name="corrected",
+        script_inputs=(ScriptInput(name="data"),),
+    )
+
+    caller = source.copy()
+    emitted = emit_replay_code(
+        compile_replay_graph(spec, display=True), output_name="corrected"
+    )
+    copied = _exec_generated_code(emitted, {"data": caller})
+    expected = source.copy()
+    expected[:, column] += 1
+    xr.testing.assert_identical(copied["corrected"], expected)
+    assert ".copy(" not in emitted
+
+
 def test_rebuild_cache_separates_detached_recorded_inputs(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -2525,7 +2795,7 @@ def test_rebuild_cache_separates_detached_recorded_inputs(
 
     def nested(path):
         return script(
-            AverageOperation(dims=("x",)),
+            QSelAggregationOperation(dims=("x",)),
             start_label="Average input",
             active_name="data_0",
             script_inputs=(
@@ -2538,12 +2808,12 @@ def test_rebuild_cache_separates_detached_recorded_inputs(
         )
 
     replay_cache: dict[str, xr.DataArray] = {}
-    source_result, _ = rebuild_script_provenance(
+    source_result, _ = replay_with_inputs(
         nested(source_path),
         live_input_resolver=lambda item: ResolvedReplayInput(source, item),
         cache=replay_cache,
     )
-    displayed_result, _ = rebuild_script_provenance(
+    displayed_result, _ = replay_with_inputs(
         nested(displayed_path),
         live_input_resolver=lambda item: ResolvedReplayInput(displayed, item),
         cache=replay_cache,
@@ -2553,21 +2823,15 @@ def test_rebuild_cache_separates_detached_recorded_inputs(
     xr.testing.assert_identical(displayed_result, displayed.mean("x"))
 
 
-def test_rebuild_executes_nested_script_once(monkeypatch) -> None:
-    calls = 0
-
-    def counted_random():
-        nonlocal calls
-        calls += 1
-        return float(calls)
-
-    monkeypatch.setattr(np.random, "random", counted_random)
+def test_rebuild_executes_nested_script_once(tmp_path) -> None:
+    marker = tmp_path / "executed"
     nested = script(
         ScriptCodeOperation(
             label="Create data",
             code=(
-                "derived = xr.DataArray("
-                "[np.random.random(), np.random.random()], dims=('x',))"
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).touch(exist_ok=False)\n"
+                "derived = xr.DataArray([1.0, 2.0], dims=('x',))"
             ),
         ),
         start_label="Create input",
@@ -2586,28 +2850,25 @@ def test_rebuild_executes_nested_script_once(monkeypatch) -> None:
         ),
     )
 
-    result, _ = rebuild_script_provenance(spec, authorize=_authorize_execution)
+    result, _ = replay_with_inputs(spec, authorize=_authorize_execution)
 
-    assert calls == 2
+    assert marker.exists()
     xr.testing.assert_identical(
         result,
         xr.DataArray([1.0, 2.0], dims=("x",)),
     )
 
 
-def test_rebuild_validates_all_inputs_before_nested_execution(monkeypatch) -> None:
-    calls = 0
-
-    def counted_random():
-        nonlocal calls
-        calls += 1
-        return 1.0
-
-    monkeypatch.setattr(np.random, "random", counted_random)
+def test_rebuild_validates_all_inputs_before_nested_execution(tmp_path) -> None:
+    marker = tmp_path / "executed"
     nested = script(
         ScriptCodeOperation(
             label="Create data",
-            code=("left = xr.DataArray([np.random.random(), 2.0], dims=('x',))"),
+            code=(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).touch()\n"
+                "left = xr.DataArray([1.0, 2.0], dims=('x',))"
+            ),
         ),
         start_label="Create left input",
         active_name="left",
@@ -2628,9 +2889,9 @@ def test_rebuild_validates_all_inputs_before_nested_execution(monkeypatch) -> No
     )
 
     with pytest.raises(ReplayGraphError, match="not valid Python"):
-        rebuild_script_provenance(spec, authorize=_authorize_execution)
+        replay_with_inputs(spec, authorize=_authorize_execution)
 
-    assert calls == 0
+    assert not marker.exists()
 
 
 def test_replay_graph_file_script_input_and_rebuild_edges(
@@ -2669,7 +2930,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
         )
 
     with pytest.raises(ReplayGraphError, match="script-derived"):
-        rebuild_script_provenance(file_spec)
+        replay_with_inputs(file_spec)
     script_spec = script(
         ScriptCodeOperation(label="Add one", code="derived = data_0 + 1.0"),
         start_label="Run script",
@@ -2682,7 +2943,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
             ),
         ),
     )
-    rebuilt, rebuilt_spec = rebuild_script_provenance(
+    rebuilt, rebuilt_spec = replay_with_inputs(
         script_spec, authorize=_authorize_execution
     )
     xr.testing.assert_identical(rebuilt, data + 1.0)
@@ -2695,7 +2956,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
         script_inputs=(ScriptInput(name="data_0", label="Closed input"),),
     )
     with pytest.raises(ReplayGraphError, match="recorded source"):
-        rebuild_script_provenance(missing_spec)
+        replay_with_inputs(missing_spec)
 
     live_calls = 0
     initial_marker = "initial-marker"
@@ -2720,7 +2981,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
             data, live_input.model_copy(update={"node_snapshot_token": current_marker})
         )
 
-    live_rebuilt, live_rebuilt_spec = rebuild_script_provenance(
+    live_rebuilt, live_rebuilt_spec = replay_with_inputs(
         live_spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -2788,7 +3049,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
             ),
         )
 
-    mixed_role_result, mixed_role_rebuilt = rebuild_script_provenance(
+    mixed_role_result, mixed_role_rebuilt = replay_with_inputs(
         mixed_role_spec,
         live_input_resolver=resolve_role,
         authorize=_authorize_execution,
@@ -2820,7 +3081,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
         miss_calls += 1
         return
 
-    rebuilt_from_miss, _rebuilt_from_miss_spec = rebuild_script_provenance(
+    rebuilt_from_miss, _rebuilt_from_miss_spec = replay_with_inputs(
         shared_file_spec,
         live_input_resolver=miss_live,
         authorize=_authorize_execution,
@@ -2846,7 +3107,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
         script_inputs=(unsupported_input,),
     )
     with pytest.raises(ReplayGraphError, match="non-replayable"):
-        rebuild_script_provenance(unsupported_spec)
+        replay_with_inputs(unsupported_spec)
 
     full_data_spec = script(
         ScriptCodeOperation(label="Copy", code="derived = data_0"),
@@ -2861,7 +3122,7 @@ def test_replay_graph_file_script_input_and_rebuild_edges(
         ),
     )
     with pytest.raises(ReplayGraphError, match="reloadable script or file"):
-        rebuild_script_provenance(full_data_spec)
+        replay_with_inputs(full_data_spec)
 
 
 def test_replay_graph_operation_code_error_edges() -> None:
@@ -2921,7 +3182,6 @@ def test_replay_graph_operation_code_uses_parameterized_names() -> None:
             assert input_name == "parent_data"
             assert output_name == "active_data"
             assert source_name == "source_data"
-            assert not reserved_names
             return f"{output_name} = {input_name} + {source_name}"
 
     code = _operation_replay_code(
@@ -2940,7 +3200,7 @@ def test_replay_graph_emits_shared_file_and_operation_prefix(
     path = tmp_path / "polarization.nc"
     source = _polarization_source(path)
     file_spec = _file_spec(path)
-    shared_stage = full_data(AverageOperation(dims=("k",)))
+    shared_stage = full_data(QSelAggregationOperation(dims=("k",)))
     left_stage = selection(
         SelOperation(kwargs={"pol": "LH"}),
         SqueezeOperation(),
@@ -2973,6 +3233,8 @@ def test_replay_graph_emits_shared_file_and_operation_prefix(
 
     assert code.count("xr.load_dataarray") == 1
     assert code.count(".qsel.mean") == 1
+    assert ".copy(" not in code
+    assert "restore_nonuniform_dims" not in code
     namespace = _exec_generated_code(code)
     expected = left_stage.apply(shared_stage.apply(source)) - right_stage.apply(
         shared_stage.apply(source)
@@ -2980,53 +3242,38 @@ def test_replay_graph_emits_shared_file_and_operation_prefix(
     xr.testing.assert_identical(namespace["derived"], expected)
 
 
-@pytest.mark.parametrize(
-    "input_names",
-    [("source_a", "source_b"), ("data_0", "data_1")],
-)
-def test_replay_graph_emits_one_readable_binding_for_shared_inputs(
-    tmp_path: pathlib.Path,
-    input_names: tuple[str, str],
-) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
-    first_name, second_name = input_names
+def test_notebook_reuses_one_scan_for_two_selections(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray(
+        np.arange(6.0).reshape(2, 3),
+        dims=("x", "eV"),
+        coords={"eV": [-1.0, 0.0, 1.0]},
+        name="scan",
+        attrs={"units": "counts"},
+    )
+    scan.to_netcdf(path)
+    source = _file_spec(path)
     spec = script(
         ScriptCodeOperation(
             label="Add selected values",
-            code=(f"result = {first_name}.isel(x=0) + {second_name}.isel(x=1)"),
+            code="result = first.isel(x=0) + second.isel(x=1)",
         ),
         start_label="Run script",
         active_name="result",
-        script_inputs=(
-            ScriptInput(
-                name=first_name,
-                label="First",
-                provenance_spec=source_spec,
-            ),
-            ScriptInput(
-                name=second_name,
-                label="Second",
-                provenance_spec=source_spec,
-            ),
+        script_inputs=tuple(
+            ScriptInput(name=name, provenance_spec=source)
+            for name in ("first", "second")
         ),
     )
 
     code = typing.cast("str", spec.display_code())
-
+    result = _exec_generated_code(code)["result"]
+    xr.testing.assert_identical(result, scan.isel(x=0) + scan.isel(x=1))
     assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
+    assert ".copy(" not in code
     assert "_itool_replay_" not in code
-    assert not any(
-        isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Name)
-        for statement in ast.parse(code).body
-    )
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(
-        namespace["result"], source.isel(x=0) + source.isel(x=1)
-    )
+    # One name for the loaded scan and one for the result.
+    assert sum(isinstance(stmt, ast.Assign) for stmt in ast.parse(code).body) == 2
 
 
 def test_replay_graph_binds_distinct_structured_inputs_directly(
@@ -3068,140 +3315,180 @@ def test_replay_graph_binds_distinct_structured_inputs_directly(
     xr.testing.assert_identical(namespace["result"], left_source + right_source)
 
 
+def _check_shared_scan_code(spec, scan, expected, clipboard, *, left_step=None) -> str:
+    if clipboard == "full":
+        replayed = replay_script_provenance(spec, {}, authorize=_authorize_execution)
+        xr.testing.assert_identical(replayed, expected)
+        code = typing.cast("str", spec.display_code())
+        assert code.count("xr.load_dataarray") == 1
+        copied = _exec_generated_code(code)
+    else:
+        scopes = [
+            _selected_script_scope(
+                "shared = data.isel(x=slice(None))", "data", "shared", {}
+            )
+        ]
+        if left_step is not None:
+            scopes.append(SelectedProvenanceScope(left_step, {"data": 0}))
+        scopes.append(
+            SelectedProvenanceScope(spec, {"left": len(scopes) - 1, "right": 0})
+        )
+        code = selected_provenance_code(scopes)
+        copied = _exec_generated_code(code, {"data": scan.copy()})
+    xr.testing.assert_identical(copied["result"], expected)
+    return code
+
+
+@pytest.mark.parametrize("clipboard", ["full", "steps"])
 @pytest.mark.parametrize(
-    "mutation_code",
+    ("update", "through_view", "copies"),
     [
-        "source_a = source_a + 10.0",
-        "source_a.values[:] += 10.0",
-        "alias = source_a\nalias.values[:] += 10.0",
-        "source_a.copy(deep=False).values[:] += 10.0",
-        ("alias = source_a if True else source_b\nalias.values[:] += 10.0"),
+        pytest.param("", False, 0, id="sum"),
+        pytest.param("left = left + 10", False, 0, id="rebind"),
+        pytest.param("left.values[:] += 10", False, 1, id="write"),
+        pytest.param("left = left.copy()\nleft.values[:] += 10", False, 1, id="copy"),
+        pytest.param("alias = left\nalias.values[:] += 10", True, 1, id="views"),
+        pytest.param(
+            "if left.size:\n    view = left.values\n    view[:] += 10",
+            False,
+            1,
+            id="conditional",
+        ),
+        pytest.param(
+            "if (values := left.values).size:\n"
+            "    if values.ndim == 1:\n        view = values\n"
+            "    else:\n        view = values[0]\n"
+            "    view += 10",
+            False,
+            1,
+            id="nested-conditional",
+        ),
+        pytest.param(
+            "for view in (left.values[::2], left.values[1::2]):\n    view += 10",
+            False,
+            1,
+            id="loop",
+        ),
+        pytest.param(
+            "import numpy as np\nvalues = np.asarray(left)\nvalues[:] += 10",
+            False,
+            1,
+            id="asarray",
+        ),
+        pytest.param(
+            "values, _ = left.values, right.values\nvalues[:] += 10",
+            False,
+            1,
+            id="unpack",
+        ),
+        pytest.param(
+            "offset, *views = 10, left.values[::2], left.values[1::2]\n"
+            "for view in views:\n    view += offset",
+            False,
+            1,
+            id="starred-unpack",
+        ),
+        pytest.param(
+            "import numpy as np\nnp.add(left.values, 10, out=(left.values,))",
+            False,
+            1,
+            id="out",
+        ),
+        pytest.param(
+            "import numpy as np\nleft = np.add(left, 12, out=left.values) - 2",
+            False,
+            1,
+            id="out-before-rebind",
+        ),
     ],
 )
-def test_replay_graph_preserves_shared_script_input_ownership(
-    tmp_path: pathlib.Path,
-    mutation_code: str,
+def test_shared_scan_preserves_the_other_operand(
+    tmp_path: pathlib.Path, update: str, through_view: bool, copies: int, clipboard: str
 ) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray(
+        np.arange(4.0), dims="x", coords={"x": [-1, 0, 1, 2]}, attrs={"units": "counts"}
+    )
+    scan.to_netcdf(path)
+    source = _file_spec(path)
+    left = right = source
+    if through_view:
+        left = script(
+            ScriptCodeOperation(
+                label="Select", code="selected = data.isel(x=slice(None))"
+            ),
+            start_label="Select input",
+            active_name="selected",
+            script_inputs=(ScriptInput(name="data", provenance_spec=source),),
+        )
+        right = compose_full_provenance(
+            source, full_data(IselOperation(kwargs={"x": slice(0, None)}))
+        )
     spec = script(
         ScriptCodeOperation(
-            label="Change one input",
-            code=f"{mutation_code}\nresult = source_a + source_b",
+            label="Change one input", code=f"{update}\nresult = left + right"
         ),
         start_label="Run script",
         active_name="result",
         script_inputs=(
-            ScriptInput(
-                name="source_a",
-                label="First",
-                provenance_spec=source_spec,
-            ),
-            ScriptInput(
-                name="source_b",
-                label="Second",
-                provenance_spec=source_spec,
-            ),
+            ScriptInput(name="left", provenance_spec=left),
+            ScriptInput(name="right", provenance_spec=right),
         ),
     )
 
-    expected = replay_script_provenance(spec, {}, authorize=_authorize_execution)
-    code = typing.cast("str", spec.display_code())
-
-    assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
-    assert "_itool_replay_" not in code
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(namespace["result"], expected)
-    xr.testing.assert_identical(expected, source * 2.0 + 10.0)
+    expected = scan * 2 + (10 if update else 0)
+    code = _check_shared_scan_code(
+        spec, scan, expected, clipboard, left_step=left if through_view else None
+    )
+    assert code.count(".copy(") == copies
 
 
-def test_replay_graph_isolates_mutation_across_shared_source_views(
-    tmp_path: pathlib.Path,
+@pytest.mark.parametrize("clipboard", ["full", "steps"])
+@pytest.mark.parametrize(
+    "inspection",
+    ["print(data.shape)", "print(data.shape)\nselected = data"],
+    ids=["inspect", "identity"],
+)
+def test_shared_scan_keeps_original_work_function_after_inspection(
+    tmp_path: pathlib.Path, clipboard: str, inspection: str
 ) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
-    first_view = compose_full_provenance(
-        source_spec,
-        full_data(IselOperation(kwargs={"x": slice(None)})),
+    path = tmp_path / "scan.nc"
+    scan = xr.DataArray(
+        [1.0, 2.0],
+        dims="x",
+        coords={"x": [-1, 1]},
+        attrs={"analyzer_work_function": 4.0},
     )
-    second_view = compose_full_provenance(
-        source_spec,
-        full_data(IselOperation(kwargs={"x": slice(0, None)})),
+    scan.to_netcdf(path)
+    source = _file_spec(path)
+    calibrated = script(
+        ScriptCodeOperation(label="Inspect scan", code=inspection),
+        KspaceWorkFunctionOperation(work_function=4.5),
+        start_label="Calibrate scan",
+        primary_input="data",
+        active_name="selected",
+        script_inputs=(ScriptInput(name="data", provenance_spec=source),),
     )
-    assert first_view is not None
-    assert second_view is not None
     spec = script(
         ScriptCodeOperation(
-            label="Change one view",
-            code="source_a.values[:] += 10.0\nresult = source_a + source_b",
+            label="Record original work function",
+            code=(
+                "result = left.assign_attrs("
+                "original=right.kspace.analyzer_work_function)"
+            ),
         ),
-        start_label="Run script",
+        start_label="Compare calibrations",
         active_name="result",
         script_inputs=(
-            ScriptInput(
-                name="source_a",
-                label="First view",
-                provenance_spec=first_view,
-            ),
-            ScriptInput(
-                name="source_b",
-                label="Second view",
-                provenance_spec=second_view,
-            ),
+            ScriptInput(name="left", provenance_spec=calibrated),
+            ScriptInput(name="right", provenance_spec=source),
         ),
     )
-
-    expected = replay_script_provenance(spec, {}, authorize=_authorize_execution)
-    code = typing.cast("str", spec.display_code())
-
-    assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(namespace["result"], expected)
-    xr.testing.assert_identical(expected, source * 2.0 + 10.0)
-
-
-def test_replay_graph_preserves_shared_script_input_identity(
-    tmp_path: pathlib.Path,
-) -> None:
-    path = tmp_path / "shared.nc"
-    source = xr.DataArray(np.arange(4.0), dims="x")
-    source.to_netcdf(path)
-    source_spec = _file_spec(path)
-    spec = script(
-        ScriptCodeOperation(
-            label="Observe input identity",
-            code=("result = source_a + (100.0 if source_a is source_b else 0.0)"),
-        ),
-        start_label="Run script",
-        active_name="result",
-        script_inputs=(
-            ScriptInput(
-                name="source_a",
-                label="First",
-                provenance_spec=source_spec,
-            ),
-            ScriptInput(
-                name="source_b",
-                label="Second",
-                provenance_spec=source_spec,
-            ),
-        ),
+    expected = scan.assign_attrs(analyzer_work_function=4.5, original=4.0)
+    code = _check_shared_scan_code(
+        spec, scan, expected, clipboard, left_step=calibrated
     )
-
-    expected = replay_script_provenance(spec, {}, authorize=_authorize_execution)
-    code = typing.cast("str", spec.display_code())
-
-    assert code.count("xr.load_dataarray") == 1
-    assert code.count(".copy(deep=True)") == 2
-    namespace = _exec_generated_code(code)
-    xr.testing.assert_identical(namespace["result"], expected)
-    xr.testing.assert_identical(expected, source)
+    assert code.count(".copy(") == code.count(".copy(deep=False)") == 1
 
 
 def test_replay_graph_replays_script_with_preserved_file_steps(
@@ -3216,7 +3503,7 @@ def test_replay_graph_replays_script_with_preserved_file_steps(
     )
     source.to_netcdf(path)
     file_spec = _file_spec(path).append_replay_stage(
-        full_data(AverageOperation(dims=("x",)))
+        full_data(QSelAggregationOperation(dims=("x",)))
     )
     local = script(
         ScriptCodeOperation(
@@ -3231,11 +3518,13 @@ def test_replay_graph_replays_script_with_preserved_file_steps(
     spec = compose_full_provenance(file_spec, local)
     assert spec is not None
     assert spec.kind == "script"
-    assert any(isinstance(step.operation, AverageOperation) for step in spec.steps)
+    assert any(
+        isinstance(step.operation, QSelAggregationOperation) for step in spec.steps
+    )
 
     replayed = replay_script_provenance(spec, {}, authorize=_authorize_execution)
 
-    expected_input = AverageOperation(dims=("x",)).apply(source)
+    expected_input = QSelAggregationOperation(dims=("x",)).apply(source)
     xr.testing.assert_identical(replayed, expected_input - expected_input.mean())
     code = typing.cast("str", spec.display_code())
     assert code.count("xr.load_dataarray") == 1
@@ -3314,7 +3603,9 @@ def test_replay_graph_composes_local_script_stage_after_script_parent() -> None:
         start_label="Run local script",
         active_name="result",
         replay_stages=(
-            ReplayStage.from_source_spec(full_data(AverageOperation(dims=("x",)))),
+            ReplayStage.from_source_spec(
+                full_data(QSelAggregationOperation(dims=("x",)))
+            ),
         ),
     )
 
@@ -3323,7 +3614,7 @@ def test_replay_graph_composes_local_script_stage_after_script_parent() -> None:
     assert spec.kind == "script"
     assert [operation.op for operation in spec.operations] == [
         "script_code",
-        "average",
+        "qsel_aggregate",
         "script_code",
     ]
 
@@ -3593,7 +3884,7 @@ def test_replay_graph_handles_structured_script_operations(
     )
     data.to_netcdf(path)
     spec = script(
-        AverageOperation(dims=("alpha",)),
+        QSelAggregationOperation(dims=("alpha",)),
         start_label="Run script",
         seed_code="avg = data_0",
         active_name="avg",
@@ -3606,14 +3897,13 @@ def test_replay_graph_handles_structured_script_operations(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     assert ".qsel.mean" in code
     namespace = _exec_generated_code(code)
     xr.testing.assert_identical(namespace["avg"], data.qsel.mean("alpha"))
 
-    graph = compile_replay_graph(spec)
     xr.testing.assert_identical(
-        execute_replay_graph(graph, authorize=_authorize_execution),
+        replay_script_provenance(spec, {}),
         data.qsel.mean("alpha"),
     )
 
@@ -3642,7 +3932,7 @@ def test_replay_graph_emits_structured_script_operation_without_identity_relays(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     lines = code.splitlines()
 
     assert not any(line.startswith("_itool_replay_") for line in lines)
@@ -3654,46 +3944,75 @@ def test_replay_graph_emits_structured_script_operation_without_identity_relays(
     )
 
 
-def test_replay_graph_preserves_script_inputs_after_structured_operation() -> None:
-    data = xr.DataArray(np.arange(3.0), dims=("x",))
+def test_operations_after_the_last_python_block_run_in_order():
+    scan = xr.DataArray([np.nan, 2.0, 3.0], dims="x", name="scan")
+    operations = (IselOperation(kwargs={"x": slice(0, 2)}), RenameOperation(name="cut"))
     spec = script(
-        AverageOperation(dims=("x",)),
-        ScriptCodeOperation(
-            label="Use original input",
-            code="derived = derived + data_0.qsel.average('x')",
-        ),
-        start_label="Run script",
-        seed_code="derived = data_0",
+        ScriptCodeOperation(label="Fill gaps", code="derived = scan.fillna(0)"),
+        *operations,
+        start_label="Scan",
         active_name="derived",
-        script_inputs=(ScriptInput(name="data_0", label="Input"),),
+        script_inputs=(ScriptInput(name="scan"),),
     )
-
-    graph = compile_replay_graph(
-        spec,
-        external_inputs={"data_0": data},
-        trusted_user_code=True,
-    )
-    script_nodes = [node for node in graph.nodes if node.kind == "script"]
-
-    assert script_nodes
-    assert any(
-        input_name == "data_0"
-        for node in script_nodes
-        for input_name, _key in node.payload["bindings"]
-    )
+    expected = xr.DataArray([0.0, 2.0], dims="x", name="cut")
+    with patch.object(
+        _records, "apply_operation", wraps=_records.apply_operation
+    ) as apply:
+        result = replay_script_provenance(
+            spec, {"scan": scan}, authorize=_authorize_execution
+        )
+    assert tuple(call.args[0] for call in apply.call_args_list) == operations
+    xr.testing.assert_identical(result, expected)
+    code = spec.display_code()
+    assert code
     xr.testing.assert_identical(
-        execute_replay_graph(graph, authorize=_authorize_execution),
-        data.qsel.average("x") + data.qsel.average("x"),
+        _exec_generated_code(code, {"scan": scan})["derived"], expected
     )
 
 
-def test_replay_graph_keeps_structured_operations_in_opaque_script() -> None:
-    data = xr.DataArray(np.arange(3.0), dims=("x",))
+@pytest.mark.parametrize("view", ["empty selection", "public data"])
+def test_hidden_selection_keeps_python_scopes_separate(view) -> None:
+    left = xr.DataArray([1.0, 2.0], dims="x")
+    right = xr.DataArray([10.0, 20.0], dims="x")
     spec = script(
-        AverageOperation(dims=("x",)),
+        start_label="Combine scans",
+        active_name="result",
+        primary_input="left",
+        script_inputs=(ScriptInput(name="left"), ScriptInput(name="right")),
+        steps=(
+            ReplayStep(
+                operation=ScriptCodeOperation(
+                    label="Adjust", code="aux = right\naux[:] = 0\nleft = left + aux"
+                )
+            ),
+            ReplayStep(operation=IselOperation(), input_policy="current")
+            if view == "empty selection"
+            else ReplayStep.from_source_spec(public_data())[0],
+            ReplayStep(
+                operation=ScriptCodeOperation(label="Add", code="result = left + right")
+            ),
+        ),
+    )
+    inputs = {"left": left, "right": right}
+    expected = left + right
+    replayed = replay_script_provenance(spec, inputs, authorize=_authorize_execution)
+    xr.testing.assert_identical(replayed, expected)
+    code = spec.display_code()
+    assert code
+    xr.testing.assert_identical(_exec_generated_code(code, inputs)["result"], expected)
+
+
+def test_interleaved_operation_uses_private_script_namespace() -> None:
+    data = xr.DataArray(np.arange(3.0), dims=("x",))
+    original = data.copy(deep=True)
+    spec = script(
+        QSelAggregationOperation(dims=("x",)),
         ScriptCodeOperation(
             label="Use temp",
-            code="derived = derived + tmp.qsel.average('x') + data_0.qsel.average('x')",
+            code=(
+                "derived = derived + tmp.qsel.average('x') + data_0.qsel.average('x')\n"
+                "data_0.values[:] = -1.0"
+            ),
         ),
         start_label="Run script",
         seed_code="tmp = data_0 + 1\nderived = tmp",
@@ -3701,21 +4020,17 @@ def test_replay_graph_keeps_structured_operations_in_opaque_script() -> None:
         script_inputs=(ScriptInput(name="data_0", label="Input"),),
     )
 
-    graph = compile_replay_graph(
-        spec,
-        external_inputs={"data_0": data},
-        trusted_user_code=True,
-    )
-    script_nodes = [node for node in graph.nodes if node.kind == "script"]
-
-    assert len(script_nodes) == 1
-    assert not any(node.kind == "operation" for node in graph.nodes)
-    assert any(
-        "derived = derived.qsel.mean(" in code
-        for code in script_nodes[0].payload["codes"]
-    )
+    with patch.object(
+        QSelAggregationOperation,
+        "replay_code",
+        side_effect=AssertionError("Rendered a stored operation"),
+    ):
+        result = replay_script_provenance(
+            spec, {"data_0": data}, authorize=_authorize_execution
+        )
+    xr.testing.assert_identical(data, original)
     xr.testing.assert_identical(
-        execute_replay_graph(graph, authorize=_authorize_execution),
+        result,
         (data + 1).qsel.average("x")
         + (data + 1).qsel.average("x")
         + data.qsel.average("x"),
@@ -3736,13 +4051,8 @@ def test_replay_graph_omits_cosmetic_coordinate_sort_operation() -> None:
         script_inputs=(ScriptInput(name="data_0", label="Input"),),
     )
 
-    graph = compile_replay_graph(spec, external_inputs={"data_0": data})
-    script_nodes = [node for node in graph.nodes if node.kind == "script"]
-    inlined_code = "\n".join(script_nodes[0].payload["codes"])
-
     assert script_provenance_replayable(spec)
     assert spec.operations == ()
-    assert "sort_coord_order" not in inlined_code
     xr.testing.assert_identical(
         replay_script_provenance(
             spec, {"data_0": data}, authorize=_authorize_execution
@@ -3790,7 +4100,7 @@ def test_replay_graph_shares_structured_console_alias_prefixes(
     path = tmp_path / "polarization.nc"
     source = _polarization_source(path)
     averaged = script(
-        AverageOperation(dims=("k",)),
+        QSelAggregationOperation(dims=("k",)),
         start_label="Run script",
         seed_code="avg = data_0",
         active_name="avg",
@@ -3812,25 +4122,27 @@ def test_replay_graph_shares_structured_console_alias_prefixes(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
-    graph = compile_replay_graph(spec, trusted_user_code=True)
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("xr.load_dataarray") == 1
     assert code.count(".qsel.mean") == 1
-    assert code.count(".copy(deep=True)") == 2
-    assert (
-        sum(
-            node.kind == "operation" and node.payload["operation"].op == "average"
-            for node in graph.nodes
-        )
-        == 1
-    )
+    assert ".copy(" not in code
     expected = source.qsel.mean("k") - source.qsel.mean("k")
     xr.testing.assert_identical(_exec_generated_code(code)["derived"], expected)
-    xr.testing.assert_identical(
-        execute_replay_graph(graph, authorize=_authorize_execution),
-        expected,
-    )
+    with (
+        patch.object(
+            _execution,
+            "_load_file_source_data",
+            wraps=_execution._load_file_source_data,
+        ) as read,
+        patch.object(
+            _records, "apply_operation", wraps=_records.apply_operation
+        ) as apply,
+    ):
+        result = replay_script_provenance(spec, {}, authorize=_authorize_execution)
+    read.assert_called_once()
+    assert [call.args[0] for call in apply.call_args_list] == [averaged.operations[0]]
+    xr.testing.assert_identical(result, expected)
 
 
 def test_replay_graph_display_normalizes_nested_derived_console_code(
@@ -3849,6 +4161,7 @@ def test_replay_graph_display_normalizes_nested_derived_console_code(
                 np.linspace(1.0, 2.0, 60).reshape(6, 10),
             ),
         },
+        name="counts",
     )
     source.to_netcdf(path)
     processed = compose_full_provenance(
@@ -3932,63 +4245,25 @@ def test_replay_graph_display_normalizes_nested_derived_console_code(
     code = typing.cast("str", ncd.display_code())
     namespace = _exec_generated_code(code)
     processed_data = (
-        (source / source.mesh_current).coarsen(alpha=3, eV=5, boundary="trim").mean()
+        (source / source.mesh_current)
+        .rename(source.name)
+        .coarsen(alpha=3, eV=5, boundary="trim")
+        .mean()
     )
     expected = (
         processed_data.sel(polarization=-1) - processed_data.sel(polarization=1)
     ) / (processed_data.sel(polarization=-1) + processed_data.sel(polarization=1))
 
     assert code.count("xr.load_dataarray") == 1
+    assert code.count("era.transform.divide_by_coord") == 1
+    assert code.count(".coarsen(") == 1
     assert "restore_nonuniform_dims" not in code
     assert len(re.findall(r"^rc =", code, flags=re.MULTILINE)) == 1
     assert len(re.findall(r"^lc =", code, flags=re.MULTILINE)) == 1
-    assert len(re.findall(r"^data_1 =", code, flags=re.MULTILINE)) == 1
-    assert len(re.findall(r"^data_2 =", code, flags=re.MULTILINE)) == 1
-    assert "derived" not in code
-    assert "ncd = data_1 / data_2" in code
-    assigned_names = [
-        statement.targets[0].id
-        for statement in ast.parse(code).body
-        if isinstance(statement, ast.Assign)
-        and len(statement.targets) == 1
-        and isinstance(statement.targets[0], ast.Name)
-    ]
-    assert len(assigned_names) == len(set(assigned_names))
-    _assert_dense_replay_temps(code)
+    assert ".copy(" not in code
+    assert "ncd = (rc - lc) / (rc + lc)" in code
+    assert "_itool_replay_" not in code
     xr.testing.assert_identical(namespace["ncd"], expected)
-
-
-def test_replay_graph_cleanup_helpers_cover_edge_cases() -> None:
-    effectful_attributes = (
-        "_itool_replay_0 = source.first\n"
-        "other = source.second\n"
-        "result = _itool_replay_0 + other"
-    )
-    assert _inline_single_use_replay_names(effectful_attributes) == effectful_attributes
-    shadowed_temporary = (
-        "_itool_replay_0 = source\n_itool_replay_0 = other\nresult = _itool_replay_0"
-    )
-    cleaned_shadowed_temporary = _inline_single_use_replay_names(shadowed_temporary)
-    namespace = {"source": object(), "other": object()}
-    exec(cleaned_shadowed_temporary, {}, namespace)  # noqa: S102
-    assert namespace["result"] is namespace["other"]
-
-    assert (
-        _compact_replay_temp_names(
-            "_itool_replay_4 = data\n_itool_replay_8 = _itool_replay_4 + 1"
-        )
-        == "_itool_replay_0 = data\n_itool_replay_1 = _itool_replay_0 + 1"
-    )
-    assert (
-        _compact_replay_temp_names(
-            "_itool_replay_0 = 'reserved'\n"
-            "_itool_replay_4 = data\n"
-            "result = _itool_replay_4"
-        )
-        == "_itool_replay_0 = 'reserved'\n"
-        "_itool_replay_1 = data\n"
-        "result = _itool_replay_1"
-    )
 
 
 @pytest.mark.parametrize(
@@ -4122,7 +4397,7 @@ def test_replay_graph_emit_reports_script_rewrite_syntax_errors(monkeypatch) -> 
         return original_replace(code, replacements)
 
     monkeypatch.setattr(
-        _graph,
+        _replay,
         "_replace_code_identifiers",
         _raise_on_input_replacement,
     )
@@ -4183,7 +4458,7 @@ def test_replay_graph_display_promotes_ui_style_script_input_names(
     assert len(re.findall(r"^left =", code, flags=re.MULTILINE)) == 1
     assert len(re.findall(r"^right =", code, flags=re.MULTILINE)) == 1
     assert "combined = xr.concat([left, right], dim='pol')" in code
-    _assert_dense_replay_temps(code)
+    assert "_itool_replay_" not in code
     xr.testing.assert_identical(
         namespace["combined"],
         xr.concat(
@@ -4251,6 +4526,25 @@ def test_replay_graph_display_keeps_helpers_from_raw_seed_inputs() -> None:
     assert "def normalize():" in code
     assert "raw / raw.max()" in code
     xr.testing.assert_identical(namespace["result"], (raw_data / raw_data.max()).mean())
+
+
+def test_display_graph_keeps_named_output_of_whole_plot(tmp_path: pathlib.Path) -> None:
+    source = xr.DataArray([1.0, 2.0], dims="x", name="scan")
+    path = tmp_path / "scan.nc"
+    source.to_netcdf(path)
+    (view,) = ReplayStep.from_source_spec(selection())
+    spec = script(
+        view.operation,
+        start_label="New Window",
+        primary_input="data",
+        active_name="selected",
+        script_inputs=(ScriptInput(name="data", provenance_spec=_file_spec(path)),),
+    )
+
+    code = emit_replay_code(
+        compile_replay_graph(spec, display=True), output_name="selected"
+    )
+    xr.testing.assert_identical(_exec_generated_code(code)["selected"], source)
 
 
 def test_replay_graph_display_hides_internal_source_view_restore_only(
@@ -4492,9 +4786,11 @@ def scale(data: xr.DataArray) -> xr.DataArray:
     xr.testing.assert_identical(namespace["result"], xr.DataArray([8.0]))
 
 
+@pytest.mark.parametrize("recorded", [False, True])
 def test_extension_code_preserves_nested_load_script_input(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
+    recorded: bool,
 ) -> None:
     script_path = tmp_path / "local_routine.py"
     script_path.write_text(
@@ -4511,19 +4807,27 @@ def scale(data: xr.DataArray) -> xr.DataArray:
         "_resolve_registered_script_capability",
         lambda *_args: _registered_routine(script_path),
     )
+    operation = _extension_routine_operation()
+    if recorded:
+        operation = operation.model_copy(
+            update={
+                "source_hash": _registered_routine(script_path).source_hash,
+                "execution_options": {"arithmetic_join": "inner"},
+            }
+        )
     spec = ToolProvenanceSpec(
         kind="script",
         start_label="Use caller data",
         seed_code=("def get_data():\n    return load_script\n\nresult = get_data()"),
         active_name="result",
-    ).append_replay_stage(full_data(_extension_routine_operation()))
+    ).append_replay_stage(full_data(operation))
     source = xr.DataArray([3.0])
 
     code = emit_replay_code(
         compile_replay_graph(spec, display=True),
         output_name="result",
     )
-    namespace = _exec_generated_code(code, {"load_script": source})
+    namespace = _exec_generated_code(code, {"load_script": source, "erlab": erlab})
 
     xr.testing.assert_identical(namespace["result"], source * 2.0)
 
@@ -4641,7 +4945,7 @@ def test_replay_graph_preserves_user_restore_named_function(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "def _restore_image_tool_dimensions_2(array):" not in code
@@ -4870,44 +5174,121 @@ def test_replay_graph_structured_script_inputs_keep_execution_copy_boundary(
         script_inputs=(ScriptInput(name="data_0", label="Input"),),
     )
 
-    graph = compile_replay_graph(
-        spec,
-        external_inputs={"data_0": data},
-        trusted_user_code=True,
-    )
-    replayed = execute_replay_graph(graph)
-
-    assert any(node.kind == "relay" for node in graph.nodes)
-    assert replayed.name == "renamed"
+    replayed = replay_script_provenance(spec, {"data_0": data})
+    xr.testing.assert_identical(replayed, data.rename("renamed"))
     assert not np.shares_memory(replayed.data, data.data)
 
 
-def test_replay_graph_disables_numbagg_only_during_execution() -> None:
-    data = xr.DataArray(np.arange(3.0), dims=("x",))
+@pytest.mark.parametrize("use_numbagg", [False, True])
+def test_replay_reduction_matches_the_active_backend(use_numbagg):
+    from erlab._provenance._operations import ReductionOperation
+
+    # These float32 values distinguish the reduction orders on supported builds.
+    values = np.ones(17, dtype=np.float32)
+    values[:2] = [1e8, -1e8]
+    scan = xr.DataArray(values, dims="x")
     spec = script(
+        ReductionOperation(method="mean", dim="x"),
+        start_label="Average",
+        active_name="result",
+        primary_input="scan",
+        script_inputs=(ScriptInput(name="scan"),),
+    )
+    with xr.set_options(use_numbagg=use_numbagg):
+        xr.testing.assert_identical(
+            replay_script_provenance(spec, {"scan": scan}), scan.mean("x")
+        )
+        assert xr.get_options()["use_numbagg"] is use_numbagg
+
+
+@pytest.mark.parametrize("use_numbagg", [False, True])
+def test_reduction_between_python_steps_matches_copied_code(use_numbagg):
+    values = np.ones((3, 17), dtype=np.float32)
+    values[:, :2] = [1e8, -1e8]
+    scan = xr.DataArray(values, dims=("eV", "sweep"))
+    spec = script(
+        QSelAggregationOperation(dims=("sweep",)),
         ScriptCodeOperation(
-            label="Record option",
-            code=(
-                "derived = data_0.copy()\n"
-                "derived.attrs['use_numbagg_during_replay'] = "
-                "xr.get_options()['use_numbagg']"
-            ),
+            label="Subtract background", code="derived = derived - background"
         ),
+        start_label="Run script",
+        seed_code="background = 0.25\nderived = scan",
+        active_name="derived",
+        script_inputs=(ScriptInput(name="scan"),),
+    )
+    code = emit_replay_code(
+        compile_replay_graph(spec, display=True, trusted_user_code=True),
+        output_name="corrected",
+        publish_output=True,
+    )
+    with xr.set_options(use_numbagg=use_numbagg):
+        expected = scan.qsel.mean("sweep") - 0.25
+        copied = _exec_generated_code(code, {"scan": scan})
+        xr.testing.assert_identical(copied["corrected"], expected)
+        xr.testing.assert_identical(
+            replay_script_provenance(
+                spec, {"scan": scan}, authorize=_authorize_execution
+            ),
+            expected,
+        )
+        assert xr.get_options()["use_numbagg"] is use_numbagg
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_script_options_are_private_through_failure_and_compute(fail):
+    from erlab._provenance._model import failure_message
+
+    data = xr.DataArray(np.arange(6), dims="x").chunk(x=2)
+    code = """
+xr.set_options(arithmetic_join="outer")
+def calculate(block):
+    options = xr.get_options()
+    return block + int(options["keep_attrs"]) + 10 * int(options["use_numbagg"])
+derived = data_0.copy(data=data_0.data.map_blocks(calculate, dtype=int))
+"""
+    if fail:
+        code += 'raise ValueError("bad selection")'
+    spec = script(
+        ScriptCodeOperation(label="Calculate", code=code),
+        RenameOperation(name="centered"),
         start_label="Run script",
         active_name="derived",
         script_inputs=(ScriptInput(name="data_0", label="Input"),),
     )
-    graph = compile_replay_graph(
-        spec,
-        external_inputs={"data_0": data},
-        trusted_user_code=True,
+    with xr.set_options(arithmetic_join="inner", keep_attrs=True, use_numbagg=True):
+        if fail:
+            with pytest.raises(ValueError, match="bad selection") as error:
+                replay_script_provenance(
+                    spec, {"data_0": data}, authorize=_authorize_execution
+                )
+            assert "Python block" in failure_message(error.value)
+        else:
+            result = replay_script_provenance(
+                spec, {"data_0": data}, authorize=_authorize_execution
+            )
+            assert result.chunks == data.chunks
+        assert xr.get_options()["arithmetic_join"] == "inner"
+        assert xr.get_options()["use_numbagg"]
+    if not fail:
+        with xr.set_options(keep_attrs=False, use_numbagg=False):
+            xr.testing.assert_identical(
+                result.compute(), (data.compute() + 11).rename("centered")
+            )
+
+
+def test_stopping_a_python_block_only_aborts_that_calculation():
+    spec = script(
+        ScriptCodeOperation(
+            label="Stop", code="derived = data_0\nraise SystemExit('stop this step')"
+        ),
+        start_label="Run script",
+        active_name="derived",
+        script_inputs=(ScriptInput(name="data_0"),),
     )
-
-    with xr.set_options(use_numbagg=True):
-        replayed = execute_replay_graph(graph, authorize=_authorize_execution)
-        assert xr.get_options()["use_numbagg"] is True
-
-    assert replayed.attrs["use_numbagg_during_replay"] is False
+    with pytest.raises(RuntimeError, match="stop this step"):
+        replay_script_provenance(
+            spec, {"data_0": xr.DataArray([1])}, authorize=_authorize_execution
+        )
 
 
 def test_replay_graph_display_preserves_whole_array_rename(
@@ -5051,7 +5432,7 @@ def test_replay_graph_uses_existing_console_alias_for_script_code(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code, {"era": erlab.analysis})
 
     assert "era = erlab.analysis" not in code
@@ -5091,7 +5472,7 @@ def test_replay_graph_uses_existing_console_alias_for_structured_code(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "era = erlab.analysis" not in code
@@ -5121,7 +5502,7 @@ def test_replay_graph_keeps_structurally_distinct_file_loads() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("xr.load_dataarray") == 2
 
@@ -5148,7 +5529,7 @@ def test_replay_graph_reuses_shared_loader_setup() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("erlab.io.set_loader('example')") == 1
     assert code.count("erlab.io.load") == 2
@@ -5181,7 +5562,7 @@ def test_replay_graph_reemits_stateful_setup_after_loader_change() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count("erlab.io.set_loader('alpha')") == 2
     assert code.count("erlab.io.set_loader('beta')") == 1
@@ -5216,7 +5597,7 @@ def test_replay_graph_does_not_merge_operations_with_different_contexts() -> Non
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
 
     assert code.count(".isel") == 2
 
@@ -5242,7 +5623,7 @@ def test_replay_graph_script_nodes_are_not_deduplicated() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code, {"xr": xr})
 
     assert code.count("xr.DataArray") == 2
@@ -5546,7 +5927,7 @@ def test_replay_graph_allows_for_loop_with_script_input() -> None:
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code, {"np": np, "xr": xr})
 
     assert "for profile in profiles:" in code
@@ -5610,7 +5991,7 @@ def test_replay_graph_allows_comprehension_with_script_input_source(
         ),
     )
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "for profile in profiles" in code
@@ -5643,7 +6024,7 @@ def test_replay_graph_display_emits_user_code_blocked_by_replay_allowlist(
     with pytest.raises(ReplayGraphError, match="unsupported Import"):
         compile_replay_graph(spec)
 
-    code = typing.cast("str", spec.derivation_code())
+    code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
     assert "import os" in code
@@ -5752,9 +6133,9 @@ def test_replay_graph_trusted_user_code_replays_nested_scripts(
     assert script_provenance_replayable(spec)
     assert provenance_requires_code_trust(spec)
     with pytest.raises(ReplayGraphError, match="not trusted"):
-        rebuild_script_provenance(spec)
+        replay_with_inputs(spec)
 
-    result, rebuilt = rebuild_script_provenance(
+    result, rebuilt = replay_with_inputs(
         spec,
         authorize=_authorize_execution,
     )
@@ -5805,7 +6186,7 @@ def test_live_inputs_bypass_unreachable_unsafe_fallback() -> None:
         live_input_resolver=resolve_live,
     )
 
-    result, _rebuilt_spec = rebuild_script_provenance(
+    result, _rebuilt_spec = replay_with_inputs(
         spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -5835,7 +6216,7 @@ def test_replay_rejects_unresolved_recorded_input(
         external_input_names={"left"},
     )
     with pytest.raises(ReplayGraphError):
-        rebuild_script_provenance(
+        replay_with_inputs(
             spec,
             live_input_resolver=lambda item: (
                 ResolvedReplayInput(left, item) if item.name == "left" else None
@@ -5895,7 +6276,7 @@ def test_live_input_resolution_uses_exact_input_across_nested_scopes() -> None:
     assert not script_provenance_replayable(recorded_shared)
     assert script_provenance_replayable(recorded_shared, allow_code=True)
 
-    result, _rebuilt_spec = rebuild_script_provenance(
+    result, _rebuilt_spec = replay_with_inputs(
         spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -5934,7 +6315,7 @@ def test_rebuild_nested_live_inputs_uses_first_resolution() -> None:
         data = left if script_input.name == "left" else right
         return ResolvedReplayInput(data, script_input)
 
-    result, _rebuilt = rebuild_script_provenance(
+    result, _rebuilt = replay_with_inputs(
         spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -5969,7 +6350,7 @@ def test_live_input_bypasses_invalid_recorded_fallback() -> None:
         spec,
         live_input_resolver=resolve_live,
     )
-    result, _rebuilt_spec = rebuild_script_provenance(
+    result, _rebuilt_spec = replay_with_inputs(
         spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -6024,7 +6405,7 @@ def test_invalid_later_fallback_precedes_any_input_load(
     )
 
     with pytest.raises(ReplayGraphError, match="not valid Python"):
-        rebuild_script_inputs(
+        resolve_script_inputs(
             (
                 ScriptInput(name="loaded", provenance_spec=file_spec),
                 ScriptInput(name="invalid", provenance_spec=invalid_fallback),
@@ -6034,7 +6415,7 @@ def test_invalid_later_fallback_precedes_any_input_load(
     assert load_calls == []
 
 
-def test_rebuild_script_inputs_rejects_unavailable_file_sources_before_loading(
+def test_resolve_script_inputs_rejects_unavailable_file_sources_before_loading(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6078,7 +6459,7 @@ def test_rebuild_script_inputs_rejects_unavailable_file_sources_before_loading(
         (extension_unavailable, "extension loader is not available"),
     ):
         with pytest.raises(ReplayGraphError, match=message):
-            rebuild_script_inputs((ScriptInput(name="source", provenance_spec=spec),))
+            resolve_script_inputs((ScriptInput(name="source", provenance_spec=spec),))
 
 
 def test_missing_later_callable_precedes_any_file_load(
@@ -6116,7 +6497,7 @@ def test_missing_later_callable_precedes_any_file_load(
     )
 
     with pytest.raises(ReplayGraphError, match="loader is not available"):
-        rebuild_script_inputs(
+        resolve_script_inputs(
             (
                 ScriptInput(name="first", provenance_spec=file_spec),
                 ScriptInput(name="second", provenance_spec=missing_callable_spec),
@@ -6155,7 +6536,7 @@ def test_live_input_classification_supports_deep_replay() -> None:
         spec,
         live_input_resolver=resolve_live,
     )
-    result, rebuilt = rebuild_script_provenance(
+    result, rebuilt = replay_with_inputs(
         spec,
         live_input_resolver=resolve_live,
         authorize=_authorize_execution,
@@ -6164,9 +6545,7 @@ def test_live_input_classification_supports_deep_replay() -> None:
     assert rebuilt.kind == "script"
 
 
-def test_rebuild_preflight_work_scales_linearly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_replay_preflight_work_scales_linearly() -> None:
     depth = 12
     spec = script(
         start_label="Create leaf input",
@@ -6181,23 +6560,13 @@ def test_rebuild_preflight_work_scales_linearly(
             script_inputs=(ScriptInput(name="child", provenance_spec=spec),),
         )
 
-    compile_calls = 0
-    compile_graph = _execution.compile_replay_graph
-
-    def counted_compile(*args, **kwargs):
-        nonlocal compile_calls
-        compile_calls += 1
-        return compile_graph(*args, **kwargs)
-
-    monkeypatch.setattr(_execution, "compile_replay_graph", counted_compile)
-
-    result, _rebuilt = rebuild_script_provenance(
-        spec,
-        authorize=_authorize_execution,
-    )
+    with patch.object(
+        _execution, "_read_program", wraps=_execution._read_program
+    ) as read:
+        result, _rebuilt = replay_with_inputs(spec, authorize=_authorize_execution)
 
     xr.testing.assert_identical(result, xr.DataArray([1.0, 2.0], dims="x"))
-    assert compile_calls <= 2 * depth
+    assert 0 < read.call_count <= 2 * depth
 
 
 def test_external_input_name_does_not_leak_into_nested_fallback(
@@ -6348,32 +6717,99 @@ def test_replay_graph_raises_typed_errors_for_unsupported_script() -> None:
         compile_replay_graph(spec, external_inputs={"data": data})
 
 
-def test_replay_graph_emits_correct_with_edge_operation_code(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("mode", ["poly", "spl"])
+@pytest.mark.parametrize("correct", [True, False])
+def test_gold_operations_replay_and_code_fit_once_on_reference(
+    gold, mode: typing.Literal["poly", "spl"], correct: bool
 ) -> None:
+    reference = gold.isel(alpha=slice(0, 12)).rename(alpha="beta")
+    reference = reference.assign_coords(beta=np.linspace(-2.0, 2.0, 12))
+    target = reference.isel(beta=slice(1, -1, 2)) + 1.0
+    fit = GoldFitOperation(
+        mode=mode,
+        along="beta",
+        angle_range=(-2.0, 2.0),
+        eV_range=(-0.1, 0.1),
+        degree=2,
+        lam=0.1,
+        bin_size=(2, 1),
+        use_step_edge=True,
+        scale_covar_edge=False,
+    )
+    center, stderr = fit.fit_edge(reference, n_jobs=1)
+    if mode == "poly":
+        result = erlab.analysis.gold.poly_from_edge(
+            center, weights=1 / stderr, along="beta", degree=2
+        )
+    else:
+        result = erlab.analysis.gold.spline_from_edge(
+            center, weights=1 / stderr, along="beta", lam=0.1
+        )
+    if correct:
+        output = GoldCorrectionOperation(along="beta", shift_coords=False)
+        expected = erlab.analysis.gold.correct_with_edge(
+            target, result, along="beta", shift_coords=False
+        )
+    else:
+        output = GoldEdgeOperation(along="beta")
+        expected = erlab.analysis.gold.evaluate_edge(target, result, along="beta")
+    spec = recipe(
+        ReplayStep(operation=fit),
+        ReplayStep(operation=output, input_bindings={"target": "spectrum"}),
+        start_label="Fit gold edge",
+        active_name=output.preferred_replay_output_name(),
+        script_inputs=(ScriptInput(name="reference"), ScriptInput(name="spectrum")),
+        primary_input="reference",
+    )
+    restored = ToolProvenanceSpec.model_validate_json(spec.model_dump_json())
+    assert restored == spec
+    assert not provenance_requires_code_trust(restored)
+    inputs = {"reference": reference, "spectrum": target}
+    with patch.object(
+        _records, "apply_operation", wraps=_records.apply_operation
+    ) as apply:
+        xr.testing.assert_allclose(replay_script_provenance(restored, inputs), expected)
+    calls = [call for call in apply.call_args_list if call.args[0] == fit]
+    assert len(calls) == 1
+    xr.testing.assert_identical(calls[0].args[1], reference)
+
+    code = emit_replay_code(
+        compile_replay_graph(restored, display=True), output_name="derived"
+    )
+    with patch.object(
+        erlab.analysis.gold, "edge", wraps=erlab.analysis.gold.edge
+    ) as edge:
+        namespace = _exec_generated_code(code, {**inputs, "era": erlab.analysis})
+    xr.testing.assert_allclose(namespace["derived"], expected)
+    edge.assert_called_once()
+    xr.testing.assert_identical(edge.call_args.args[0], reference)
+    for key, value in fit.edge_kwargs().items():
+        assert edge.call_args.kwargs[key] == value
+
+
+def test_replay_graph_emits_correct_with_edge_operation_code(
+    tmp_path, gold_fit_res, gold
+):
     path = tmp_path / "scan.nc"
-    data = xr.DataArray([1.0, 2.0], dims=("x",), coords={"x": [0.0, 1.0]})
-    data.to_netcdf(path)
-    edge_fit = xr.Dataset({"center": ("x", [0.0, 1.0])})
-
-    def correct_with_edge(data_arg, edge_fit_arg, *, shift_coords=True):
-        xr.testing.assert_identical(edge_fit_arg, edge_fit)
-        return data_arg.assign_attrs(shift_coords=shift_coords)
-
-    monkeypatch.setattr(erlab.analysis.gold, "correct_with_edge", correct_with_edge)
+    gold.to_netcdf(path)
+    data = xr.load_dataarray(path)
+    expected = erlab.analysis.gold.correct_with_edge(
+        data, gold_fit_res, shift_coords=False
+    )
+    operation = CorrectWithEdgeOperation.from_fit(gold_fit_res, shift_coords=False)
+    assert isinstance(operation.edge_fit, tuple)
     spec = compose_full_provenance(
         _file_spec(path),
-        full_data(CorrectWithEdgeOperation(edge_fit=edge_fit, shift_coords=False)),
+        full_data(operation),
     )
     assert spec is not None
 
-    graph = compile_replay_graph(spec)
+    graph = compile_replay_graph(spec, display=True)
     code = emit_replay_code(graph, output_name="derived")
     namespace = _exec_generated_code(code)
 
-    assert namespace["derived"].attrs["shift_coords"] is False
-    assert execute_replay_graph(graph).attrs["shift_coords"] is False
+    xr.testing.assert_identical(namespace["derived"], expected)
+    xr.testing.assert_identical(replay_file_provenance(spec), expected)
 
 
 def test_replay_graph_execution_matches_emitted_code(tmp_path: pathlib.Path) -> None:
@@ -6386,12 +6822,12 @@ def test_replay_graph_execution_matches_emitted_code(tmp_path: pathlib.Path) -> 
     source.to_netcdf(path)
     spec = compose_full_provenance(
         _file_spec(path),
-        full_data(AverageOperation(dims=("y",))),
+        full_data(QSelAggregationOperation(dims=("y",))),
     )
     assert spec is not None
 
-    graph = compile_replay_graph(spec)
-    replayed = execute_replay_graph(graph)
+    graph = compile_replay_graph(spec, display=True)
+    replayed = replay_file_provenance(spec)
     code = emit_replay_code(graph, output_name="derived")
     namespace = _exec_generated_code(code)
 
@@ -6449,6 +6885,67 @@ def load_data(path: Path) -> xr.DataArray:
     xr.testing.assert_identical(namespace["derived"], xr.DataArray([4.0]))
 
 
+def test_recorded_code_requires_the_applied_extension_version(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from erlab._provenance import FileLoad, FileVersion, ProvenanceGraph
+    from erlab._provenance._recorded_code import _emit_recorded_lineage
+
+    script_path = tmp_path / "loader.py"
+    script_path.write_text(
+        "from pathlib import Path\nimport xarray as xr\n"
+        "from erlab.extensions import loader\n"
+        "@loader()\ndef load_data(path: Path) -> xr.DataArray:\n"
+        "    return xr.DataArray(int(path.read_text()))\n"
+    )
+    monkeypatch.setattr(
+        extension_api,
+        "_resolve_registered_script_capability",
+        lambda *_args: _registered_loader(script_path),
+    )
+    data_path = tmp_path / "value.txt"
+    data_path.write_text("5")
+    call = FileReplayCall(
+        kind="extension_loader",
+        target=script_path.name,
+        source_hash=_registered_loader(script_path).source_hash,
+        capability_id="load_data",
+        selection=FileDataSelection(kind="dataarray"),
+    )
+
+    def read_file(source, call):
+        version = FileVersion.capture(source.path)
+        module = erlab.extensions.load_script(
+            script_path, expected_source_hash=call.source_hash
+        )
+        return module.load_data(pathlib.Path(source.path)), version
+
+    graph = ProvenanceGraph(read_file=read_file)
+    revision = graph.derive("scan", FileLoad(graph.file_source(str(data_path)), call))
+
+    def copy_code():
+        return _emit_recorded_lineage(
+            graph.recorded_lineage(revision),
+            output_name="scan",
+        )
+
+    code = copy_code()
+    xr.testing.assert_identical(
+        _exec_generated_code(code)["scan"], graph.data(revision)
+    )
+    data_path.write_text("6")
+    with pytest.raises(OSError, match="has changed"):
+        _exec_generated_code(code)
+    data_path.write_text("5")
+    revision = graph.reload("scan")
+    code = copy_code()
+    script_path.write_text(script_path.read_text() + "# edited\n")
+    with pytest.raises(erlab.extensions.ExtensionImportError, match="expected hash"):
+        _exec_generated_code(code)
+    with pytest.raises(ReplayGraphError, match="Recorded version"):
+        copy_code()
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [
@@ -6467,21 +6964,21 @@ def test_partition_module_prologue_without_combined_docstring_and_future(
     code: str,
     expected: tuple[str | None, str, str],
 ) -> None:
-    assert _graph._partition_module_prologue(code) == expected
+    assert _replay._partition_module_prologue(code) == expected
 
 
 def test_script_output_rename_handles_identity_and_annotated_binding() -> None:
     codes = ["result: object = data", "final = result"]
 
     assert (
-        _graph._replace_script_output_identifiers(
+        _replay._replace_script_output_identifiers(
             codes,
             previous_name="result",
             output_name="result",
         )
         == codes
     )
-    assert _graph._replace_script_output_identifiers(
+    assert _replay._replace_script_output_identifiers(
         codes,
         previous_name="result",
         output_name="processed",
@@ -6546,7 +7043,7 @@ def test_script_code_flushes_before_framework_named_output(active_name: str) -> 
 
 
 def test_script_output_rename_starts_at_an_earlier_conditional_binding() -> None:
-    renamed = _graph._replace_script_output_identifiers(
+    renamed = _replay._replace_script_output_identifiers(
         ["if False:\n    result = data\nresult = data + 1"],
         previous_name="result",
         output_name="processed",
@@ -6559,7 +7056,7 @@ def test_script_output_rename_starts_at_an_earlier_conditional_binding() -> None
 
 
 def test_script_output_rename_waits_for_a_later_binding() -> None:
-    renamed = _graph._replace_script_output_identifiers(
+    renamed = _replay._replace_script_output_identifiers(
         ["intermediate = data", "result = intermediate + 1"],
         previous_name="result",
         output_name="processed",
@@ -6615,7 +7112,7 @@ def scale(data: xr.DataArray) -> xr.DataArray:
     xr.testing.assert_identical(namespace["result"], source * 2.0)
 
 
-def test_replay_graph_avoids_reserved_copy_suffixes(tmp_path: pathlib.Path) -> None:
+def test_read_only_branches_reuse_one_scan(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "shared.nc"
     source = xr.DataArray(np.arange(3.0), dims="x")
     source.to_netcdf(path)
@@ -6625,7 +7122,7 @@ def test_replay_graph_avoids_reserved_copy_suffixes(tmp_path: pathlib.Path) -> N
         return script(
             ScriptCodeOperation(
                 label="Change source",
-                code=f"source_2 = None\nresult = source + {delta}",
+                code=f"result = source + {delta}",
             ),
             start_label="Run branch",
             active_name="result",
@@ -6662,7 +7159,8 @@ def test_replay_graph_avoids_reserved_copy_suffixes(tmp_path: pathlib.Path) -> N
     code = typing.cast("str", spec.display_code())
     namespace = _exec_generated_code(code)
 
-    assert "source_3 = loaded_data.copy(deep=True)" in code
+    assert code.count("xr.load_dataarray") == 1
+    assert ".copy(" not in code
     xr.testing.assert_identical(namespace["total"], source * 2 + 3)
 
 
@@ -6764,10 +7262,10 @@ def test_selected_steps_code_preserves_script_inputs_and_function_scope(
                 ),
             )
         ),
-        ReplayStep(operation=AverageOperation(dims=("x",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
     )
 
-    code = selected_steps_code(
+    code = _selected_steps_code(
         steps, input_name="data", output_name="result", input_alias=input_alias
     )
     namespace = {"data": source, "reference": reference}
@@ -6853,6 +7351,22 @@ def test_selected_notebook_scopes_publish_bindings_before_later_functions(
     assert events == ["A", "X", "B"]
     assert ".copy(" not in code
     assert "_itool_replay_" not in code
+
+
+def test_selected_scopes_share_an_output_read_by_name() -> None:
+    source = xr.DataArray([1.0, 2.0], dims="x")
+    code = selected_provenance_code(
+        (
+            _selected_script_scope("scan = data * 10", "data", "scan", {}),
+            _selected_script_scope(
+                "left[0] = 0\nmasked = left", "left", "masked", {"left": 0}
+            ),
+            _selected_script_scope("scaled = scan * 2", "scan", "scaled", {}),
+        )
+    )
+    copied = _exec_generated_code(code, {"data": source})
+    xr.testing.assert_identical(copied["masked"], xr.DataArray([0.0, 20.0], dims="x"))
+    xr.testing.assert_identical(copied["scaled"], xr.DataArray([20.0, 40.0], dims="x"))
 
 
 @pytest.mark.parametrize("recorded", [False, True])
@@ -7797,31 +8311,6 @@ def test_selected_code_keeps_explicit_alias_needed_by_deletion(seed: bool) -> No
     assert "_input" not in code
 
 
-@pytest.mark.parametrize("read_alias", [False, True])
-@pytest.mark.parametrize("cleanup", ["adjacent", "single", "simple", "copy", "display"])
-def test_generated_code_cleanup_keeps_bindings_needed_by_deletion(
-    cleanup: str, read_alias: bool
-) -> None:
-    alias = "_itool_replay_0"
-    expression = alias if read_alias else "data"
-    code = f"{alias} = data\nresult = {expression} + 1\ndel {alias}"
-    if cleanup == "copy":
-        cleaned = _remove_unused_generated_copies(code, {alias})
-    elif cleanup == "display":
-        cleaned = _simplify_display_code(code, inline_targets={alias})
-    else:
-        cleaned = {
-            "adjacent": _inline_adjacent_replay_assignments,
-            "single": _inline_single_use_replay_names,
-            "simple": _inline_simple_name_aliases,
-        }[cleanup](code)
-    source = xr.DataArray(np.arange(6.0).reshape(3, 2), dims=("x", "eV"))
-    namespace = _exec_generated_code(cleaned, {"data": source})
-
-    xr.testing.assert_identical(namespace["result"], source + 1)
-    assert alias not in namespace
-
-
 def test_script_name_validation_deletes_function_without_reading_dependencies() -> None:
     code = "def unused():\n    return missing\ndel unused\nresult = data + 1"
     available = {"data"}
@@ -7894,7 +8383,7 @@ def test_selected_code_keeps_eager_comprehension_binding_order(
             )
         )
         if composed
-        else selected_steps_code(
+        else _selected_steps_code(
             consumer.spec.steps, input_name="prepared", output_name="result"
         )
     )
@@ -7960,8 +8449,7 @@ def test_trusted_script_replay_initializes_implicit_alias_needed_by_deletion() -
         active_name="result",
         seed_code="del era\nresult = xr.DataArray([1.0, 2.0], dims='x')",
     )
-    graph = compile_replay_graph(spec, trusted_user_code=True)
-    result = execute_replay_graph(graph, authorize=_authorize_execution)
+    result = replay_script_provenance(spec, {}, authorize=_authorize_execution)
 
     xr.testing.assert_identical(result, xr.DataArray([1.0, 2.0], dims="x"))
 
@@ -8298,7 +8786,7 @@ def test_script_name_validation_does_not_create_bindings(code: str) -> None:
 
 
 def test_selected_steps_code_keeps_definition_time_bindings() -> None:
-    code = selected_steps_code(
+    code = _selected_steps_code(
         (
             ReplayStep(
                 operation=ScriptCodeOperation(
@@ -8798,10 +9286,14 @@ def test_selected_notebook_scopes_reserve_emitted_extension_bindings(
 def test_selected_notebook_scopes_forward_captured_source_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def expression_code(self, input_name, *, source_name=None):
+    def expression_code_with_inputs(self, input_name, inputs, *, source_name=None):
         return f"({input_name} + {source_name}).qsel.mean('x')"
 
-    monkeypatch.setattr(AverageOperation, "expression_code", expression_code)
+    monkeypatch.setattr(
+        QSelAggregationOperation,
+        "expression_code_with_inputs",
+        expression_code_with_inputs,
+    )
     source = xr.DataArray(np.arange(6.0).reshape(3, 2), dims=("x", "y"))
     first = selected_steps_spec(
         (
@@ -8826,7 +9318,7 @@ def test_selected_notebook_scopes_forward_captured_source_names(
         output_name="derived",
     )
     last = selected_steps_spec(
-        (ReplayStep(operation=AverageOperation(dims=("x",))),),
+        (ReplayStep(operation=QSelAggregationOperation(dims=("x",))),),
         input_name="data",
         output_name="result",
     )
@@ -8915,7 +9407,7 @@ def test_selected_notebook_scopes_reject_protected_external_input_names(
         ),
     )
     with pytest.raises(ReplayGraphError, match="conflicts with a replay global"):
-        selected_steps_code(steps, input_name=input_name, output_name="result")
+        _selected_steps_code(steps, input_name=input_name, output_name="result")
 
 
 def test_selected_notebook_scopes_ignore_local_bindings_when_capturing_outputs() -> (
@@ -9013,7 +9505,7 @@ def test_selected_notebook_scopes_reject_opaque_import_across_bound_values() -> 
         )
 
     source = xr.DataArray([10.0])
-    code = selected_steps_code(
+    code = _selected_steps_code(
         (
             ReplayStep(
                 operation=ScriptCodeOperation(
@@ -9105,7 +9597,7 @@ def test_selected_notebook_scopes_share_module_prologues() -> None:
 def test_selected_steps_code_preserves_input_named_like_output() -> None:
     source = xr.DataArray([8.0])
     reference = xr.DataArray([2.0])
-    code = selected_steps_code(
+    code = _selected_steps_code(
         (
             ReplayStep(
                 operation=ScriptCodeOperation(
@@ -9123,44 +9615,10 @@ def test_selected_steps_code_preserves_input_named_like_output() -> None:
     assert ".copy(" not in code
 
 
-@pytest.mark.parametrize(
-    "expression", ["np.add(trigger.value, derived)", "trigger.value + np.abs(derived)"]
-)
-def test_selected_steps_code_preserves_input_before_effectful_property(
-    expression: str,
-) -> None:
-    source = xr.DataArray([2.0])
-    namespace = {"data": source, "np": np}
-
-    class Trigger:
-        @property
-        def value(self) -> float:
-            namespace["data"] = xr.DataArray([100.0])
-            return 1.0
-
-    namespace["trigger"] = Trigger()
-    code = selected_steps_code(
-        (
-            ReplayStep(
-                operation=ScriptCodeOperation(
-                    label="Read input after property", code=f"derived = {expression}"
-                )
-            ),
-        ),
-        input_name="data",
-        input_alias="derived",
-        output_name="derived",
-    )
-    exec(code, namespace)  # noqa: S102
-
-    xr.testing.assert_identical(namespace["derived"], source + 1.0)
-    xr.testing.assert_identical(namespace["data"], xr.DataArray([100.0]))
-
-
 def test_rebuild_captures_raw_and_source_checkpoints_on_cache_hits(
     tmp_path: pathlib.Path,
 ) -> None:
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
 
     data = xr.DataArray(np.arange(12.0).reshape(4, 3), dims=("x", "y"))
     path = tmp_path / "raw-checkpoint.nc"
@@ -9184,16 +9642,20 @@ def test_rebuild_captures_raw_and_source_checkpoints_on_cache_hits(
         revisions = _ProvenanceRevisionStore()
 
         def capture(
-            value: xr.DataArray, item: ScriptInput, *, revisions=revisions
-        ) -> ScriptInput:
-            revision_id = revisions.add(
+            value: xr.DataArray,
+            item: ScriptInput,
+            previous: str | None,
+            *,
+            revisions=revisions,
+        ) -> str:
+            assert previous is None
+            return revisions.add(
                 value,
                 item.parsed_provenance_spec(),
                 primary_revision_id=item.revision_id,
             )
-            return item.model_copy(update={"revision_id": revision_id})
 
-        result, rebuilt = rebuild_script_provenance(
+        result, rebuilt = replay_with_inputs(
             spec, cache=cache, _capture_input_revision=capture
         )
         owner = rebuilt.script_inputs[0]
@@ -9217,7 +9679,7 @@ def test_composed_primary_source_runs_once(tmp_path: pathlib.Path) -> None:
     path = tmp_path / "composed-source.nc"
     raw.to_netcdf(path)
     local = recipe(
-        ReplayStep(operation=AverageOperation(dims=("y",))),
+        ReplayStep(operation=QSelAggregationOperation(dims=("y",))),
         start_label="Average source",
         active_name="average",
         primary_input="data",
@@ -9230,9 +9692,7 @@ def test_composed_primary_source_runs_once(tmp_path: pathlib.Path) -> None:
     )
     composed = compose_full_provenance(_file_spec(path), local)
     expected = raw.isel(x=slice(1, None)).mean("y")
-    xr.testing.assert_identical(
-        execute_replay_graph(compile_replay_graph(composed)), expected
-    )
+    xr.testing.assert_identical(replay_script_provenance(composed, {}), expected)
     code = emit_replay_code(
         compile_replay_graph(composed, display=True), output_name="average"
     )
@@ -9257,14 +9717,12 @@ def test_composition_preserves_pinned_root_provider(tmp_path: pathlib.Path) -> N
     )
     composed = compose_full_provenance(parent, local)
     path.unlink()
-    graph = compile_replay_graph(
+    result = _execution._replay(
         composed,
-        trusted_user_code=True,
-        live_input_resolver=lambda item: _graph.ResolvedReplayInput(raw, item, "raw"),
+        live_input_resolver=lambda item: ResolvedReplayInput(raw, item, "raw"),
+        authorize=_authorize_execution,
     )
-    xr.testing.assert_identical(
-        execute_replay_graph(graph, authorize=_authorize_execution), raw + 2
-    )
+    xr.testing.assert_identical(result, raw + 2)
     assert composed.root_input == owner
 
 
@@ -9312,7 +9770,7 @@ def test_input_source_extension_controls_reload_capability(
 
 
 def test_raw_provider_replaces_stale_selected_checkpoint_ancestry() -> None:
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
+    from erlab._provenance._revisions import _ProvenanceRevisionStore
 
     raw = xr.DataArray(np.arange(6.0), dims="x")
     revisions = _ProvenanceRevisionStore()
@@ -9328,16 +9786,16 @@ def test_raw_provider_replaces_stale_selected_checkpoint_ancestry() -> None:
     )
     parents = []
 
-    def capture(value: xr.DataArray, item: ScriptInput) -> ScriptInput:
+    def capture(value: xr.DataArray, item: ScriptInput, previous: str | None) -> str:
+        assert previous == "stale-selected"
         parents.append(item.revision_id)
-        revision_id = revisions.add(
+        return revisions.add(
             value, item.parsed_provenance_spec(), primary_revision_id=item.revision_id
         )
-        return item.model_copy(update={"revision_id": revision_id})
 
-    result, rebuilt = rebuild_script_provenance(
+    result, rebuilt = replay_with_inputs(
         spec,
-        live_input_resolver=lambda item: _graph.ResolvedReplayInput(raw, item, "raw"),
+        live_input_resolver=lambda item: _replay.ResolvedReplayInput(raw, item, "raw"),
         _capture_input_revision=capture,
     )
     xr.testing.assert_identical(result, raw.isel(x=slice(1, None)))
@@ -9348,3 +9806,55 @@ def test_raw_provider_replaces_stale_selected_checkpoint_ancestry() -> None:
         record.revision_id
         for record in revisions.reachable((rebuilt.root_input.resolved_revision_id,))
     }
+
+
+@pytest.mark.parametrize("as_view", [False, True])
+def test_file_replay_keeps_shared_scan_private(tmp_path, as_view):
+    from erlab._provenance._checkpoint import FileReads
+
+    source = xr.DataArray(np.arange(6.0), dims="x")
+    path = tmp_path / "scan.nc"
+    source.to_netcdf(path)
+    scan = _file_spec(path)
+    files = FileReads()
+    files.shared_scans[str(path)] = {}
+    spec = scan
+    if as_view:
+        spec = compose_full_provenance(
+            scan, full_data(IselOperation(kwargs={"x": slice(1, None)}))
+        )
+
+    for _ in range(2):
+        result = replay_file_provenance(spec, files=files)
+        xr.testing.assert_identical(result, source[1:] if as_view else source)
+        assert len(files.shared_scans[str(path)]) == 1
+        result.values[:] = -1.0
+    xr.testing.assert_identical(replay_file_provenance(scan, files=files), source)
+
+
+def test_resolving_named_input_skips_unused_nested_copies(monkeypatch):
+    scan = xr.DataArray(np.arange(24.0).reshape(4, 6), dims=("x", "y"))
+    average = recipe(
+        ReplayStep(operation=QSelAggregationOperation(dims=("x",))),
+        start_label="Average input",
+        active_name="average",
+        primary_input="scan",
+        script_inputs=(ScriptInput(name="scan", node_uid="source"),),
+    )
+    copy = xr.DataArray.copy
+    copies = []
+
+    def observe(data, deep=True, **kwargs):
+        if deep and np.shares_memory(data.data, scan.data):
+            copies.append(data.shape)
+        return copy(data, deep=deep, **kwargs)
+
+    monkeypatch.setattr(xr.DataArray, "copy", observe)
+    values, _ = resolve_script_inputs(
+        (ScriptInput(name="average", provenance_spec=average),),
+        live_input_resolver=lambda item: (
+            ResolvedReplayInput(scan, item) if item.node_uid == "source" else None
+        ),
+    )
+    xr.testing.assert_identical(values["average"], scan.mean("x"))
+    assert not copies

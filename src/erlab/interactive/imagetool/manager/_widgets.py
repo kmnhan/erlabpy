@@ -36,19 +36,18 @@ from erlab.interactive.imagetool.manager._server import _ManagerServer, _Watcher
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+    from erlab._provenance._files import _LoadSourceDetails
     from erlab.interactive.explorer._tabbed_explorer import _TabbedExplorer
-    from erlab.interactive.imagetool._load_source import _LoadSourceDetails
-    from erlab.interactive.imagetool._provenance._model import ToolProvenanceSpec
     from erlab.interactive.imagetool.manager import ImageToolManager
-    from erlab.interactive.imagetool.manager._revisions import _ProvenanceRevisionStore
 
 logger = logging.getLogger(__name__)
 
-_METADATA_DERIVATION_CODE_ROLE = int(QtCore.Qt.ItemDataRole.UserRole)
-_METADATA_DERIVATION_COPYABLE_ROLE = _METADATA_DERIVATION_CODE_ROLE + 1
-_METADATA_DERIVATION_ROW_ROLE = _METADATA_DERIVATION_CODE_ROLE + 2
-_METADATA_DERIVATION_ACTIVATABLE_ROLE = _METADATA_DERIVATION_CODE_ROLE + 3
-_METADATA_DERIVATION_TARGET_ROWS_ROLE = _METADATA_DERIVATION_CODE_ROLE + 4
+_METADATA_DERIVATION_ROW_ROLE = int(QtCore.Qt.ItemDataRole.UserRole)
+_METADATA_DERIVATION_ACTIVATABLE_ROLE = _METADATA_DERIVATION_ROW_ROLE + 1
+_METADATA_DERIVATION_TARGET_ROWS_ROLE = _METADATA_DERIVATION_ROW_ROLE + 2
+_METADATA_DERIVATION_SETTINGS_ROLE = _METADATA_DERIVATION_ROW_ROLE + 3
+_METADATA_DERIVATION_NUMBER_ROLE = _METADATA_DERIVATION_ROW_ROLE + 4
+_METADATA_DERIVATION_INPUT_ROLE = _METADATA_DERIVATION_ROW_ROLE + 5
 _QWIDGETSIZE_MAX = 16777215
 _MANAGER_SETTINGS_PATH_ENV_VAR = "ERLAB_IMAGETOOL_MANAGER_SETTINGS_PATH"
 _RECENT_WORKSPACES_SETTINGS_KEY = "recent_workspaces"
@@ -57,32 +56,11 @@ _DEPENDENCY_STATUS_LABELS: dict[str, str] = {
     "changed": "Changed",
     "missing": "Missing",
 }
-_DEPENDENCY_STATUS_BADGES: dict[str, str] = {
-    "changed": "Changed",
-    "missing": "Missing",
-}
 _DEPENDENCY_STATUS_TOOLTIPS: dict[str, str] = {
     "current": "All recorded live inputs are still open and unchanged.",
     "changed": "At least one recorded live input has changed since this data was made.",
     "missing": "At least one recorded live input is no longer open.",
 }
-
-
-@dataclass(frozen=True)
-class _ProvenanceReplayResult:
-    data: xr.DataArray
-    provenance_spec: ToolProvenanceSpec
-    revisions: _ProvenanceRevisionStore | None = None
-
-    def commit_revisions(self, store: _ProvenanceRevisionStore) -> None:
-        if self.revisions is not None:
-            store.merge(self.revisions)
-
-
-class _ScriptRebuildError(RuntimeError):
-    def __init__(self, message: str, *, details: str = "") -> None:
-        super().__init__(message)
-        self.details = details
 
 
 class _TrustedProvenanceReplayCancelled(RuntimeError):
@@ -143,6 +121,120 @@ class _WarningEmitter(QtCore.QObject):
     warning_received = QtCore.Signal(str, int, str, str)
 
 
+class _HistoryDelegate(QtWidgets.QStyledItemDelegate):
+    """Leave selection, focus and tree decoration to the platform style."""
+
+    def __init__(self, tree: QtWidgets.QTreeWidget) -> None:
+        super().__init__(tree)
+        # Ask the native button for its size and style without creating one
+        # widget and layout for each step in a long history.
+        self._button = QtWidgets.QPushButton(tree)
+        self._button.setAutoDefault(False)
+        self._button.hide()
+
+    def sizeHint(self, option, index):
+        if index.column() and (
+            label := index.data(QtCore.Qt.ItemDataRole.AccessibleTextRole)
+        ):
+            self._button.setText(label)
+            return self._button.sizeHint() + QtCore.QSize(9, 4)
+        size = super().sizeHint(option, index)
+        if index.column() == 0:
+            height = option.fontMetrics.height()
+            if index.data(_METADATA_DERIVATION_SETTINGS_ROLE):
+                height = 2 * height + 3
+            size.setHeight(
+                height
+                + (
+                    10
+                    if index.parent().isValid()
+                    or index.data(_METADATA_DERIVATION_INPUT_ROLE)
+                    else 18
+                )
+            )
+        return size
+
+    def paint(self, painter, option, index):
+        if painter is None:
+            return
+        if index.column():
+            super().paint(painter, option, index)
+            if label := index.data(QtCore.Qt.ItemDataRole.AccessibleTextRole):
+                self._button.setText(label)
+                button = QtWidgets.QStyleOptionButton()
+                self._button.initStyleOption(button)
+                button.rect = QtWidgets.QStyle.alignedRect(
+                    option.direction,
+                    QtCore.Qt.AlignmentFlag.AlignRight
+                    | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                    self._button.sizeHint(),
+                    option.rect.adjusted(2, 0, -7, 0),
+                )
+                self._button.style().drawControl(
+                    QtWidgets.QStyle.ControlElement.CE_PushButton,
+                    button,
+                    painter,
+                    self._button,
+                )
+            return
+        if not index.data(_METADATA_DERIVATION_NUMBER_ROLE) and not index.data(
+            _METADATA_DERIVATION_SETTINGS_ROLE
+        ):
+            super().paint(painter, option, index)
+            return
+        opt = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        style = (
+            opt.widget.style()
+            if opt.widget is not None
+            else QtWidgets.QApplication.style()
+        )
+        if style is None:
+            return
+        title, opt.text = opt.text, ""
+        style.drawControl(
+            QtWidgets.QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget
+        )
+        selected = opt.state & QtWidgets.QStyle.StateFlag.State_Selected
+        color = opt.palette.highlightedText() if selected else opt.palette.text()
+        rect = opt.rect.adjusted(2, 0, -5, 0)
+        detail = index.data(_METADATA_DERIVATION_SETTINGS_ROLE)
+        offset = opt.fontMetrics.height() + 3 if detail else 0
+        align = QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft
+        painter.save()
+        try:
+            painter.setPen(color.color())
+            if number := index.data(_METADATA_DERIVATION_NUMBER_ROLE):
+                painter.setOpacity(0.82)
+                painter.drawText(rect, align, str(number))
+                rect.adjust(
+                    opt.fontMetrics.horizontalAdvance(str(number)) + 12, 0, 0, 0
+                )
+            font = QtGui.QFont(opt.font)
+            font.setWeight(QtGui.QFont.Weight.DemiBold)
+            painter.setOpacity(1)
+            painter.setFont(font)
+            painter.drawText(
+                rect.adjusted(0, 0, 0, -offset),
+                align,
+                painter.fontMetrics().elidedText(
+                    title, QtCore.Qt.TextElideMode.ElideRight, max(0, rect.width())
+                ),
+            )
+            if detail:
+                painter.setOpacity(0.82)
+                painter.setFont(opt.font)
+                painter.drawText(
+                    rect.adjusted(0, offset, 0, 0),
+                    align,
+                    opt.fontMetrics.elidedText(
+                        detail, QtCore.Qt.TextElideMode.ElideRight, max(0, rect.width())
+                    ),
+                )
+        finally:
+            painter.restore()
+
+
 class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
     copy_requested = QtCore.Signal()
     paste_requested = QtCore.Signal()
@@ -153,14 +245,33 @@ class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
         self._item_children_populator: (
             Callable[[QtWidgets.QTreeWidgetItem], None] | None
         ) = None
-        self.setColumnCount(1)
+        self.setColumnCount(2)
         self.setHeaderHidden(True)
         self.setRootIsDecorated(True)
+        self.setIndentation(14)
+        self.setAlternatingRowColors(True)
+        self.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.setItemDelegate(_HistoryDelegate(self))
+        header = self.header()
+        if header is not None:
+            header.setStretchLastSection(False)
+            header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+            header.setSectionResizeMode(
+                1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+            )
         self.setItemsExpandable(True)
         self.setExpandsOnDoubleClick(False)
         self.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.context_menu_requested)
         self.itemExpanded.connect(self._populate_item_children)
+
+        self.itemClicked.connect(self._activate_action)
+
+    def _activate_action(self, item: QtWidgets.QTreeWidgetItem, column: int) -> None:
+        if column == 1 and item.data(1, QtCore.Qt.ItemDataRole.AccessibleTextRole):
+            self.itemActivated.emit(item, column)
 
     def set_item_children_populator(
         self,
@@ -171,27 +282,6 @@ class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
     def _populate_item_children(self, item: QtWidgets.QTreeWidgetItem) -> None:
         if self._item_children_populator is not None:
             self._item_children_populator(item)
-
-    def _flattened_items(self) -> list[QtWidgets.QTreeWidgetItem]:
-        items: list[QtWidgets.QTreeWidgetItem] = []
-
-        def collect(item: QtWidgets.QTreeWidgetItem) -> None:
-            items.append(item)
-            for child_index in range(item.childCount()):
-                child = item.child(child_index)
-                # Valid child indices return items; guard for Qt binding safety.
-                if child is not None:  # pragma: no branch
-                    collect(child)
-
-        for row in range(self.topLevelItemCount()):
-            item = self.topLevelItem(row)
-            # Valid top-level indices return items; guard for Qt binding safety.
-            if item is not None:  # pragma: no branch
-                collect(item)
-        return items
-
-    def addItem(self, item: QtWidgets.QTreeWidgetItem) -> None:
-        self.addTopLevelItem(item)
 
     def _clear_contents_safely(self) -> None:
         """Remove items after transferring each item to Python ownership."""
@@ -213,167 +303,6 @@ class _MetadataDerivationListWidget(QtWidgets.QTreeWidget):
                 detached.append(item)
                 for child in children:
                     self.addTopLevelItem(child)
-
-    def setUniformItemSizes(self, enabled: bool) -> None:
-        self.setUniformRowHeights(enabled)
-
-    def count(self) -> int:
-        """Return the number of materialized tree items."""
-        return len(self._flattened_items())
-
-    def conceptual_count(self) -> int:
-        """Return the total row count, materializing lazy provenance as needed."""
-        count = 0
-        for row in range(self.topLevelItemCount()):
-            item = self.topLevelItem(row)
-            if item is not None:  # pragma: no branch - valid Qt row
-                count += self._conceptual_item_count(item)
-        return count
-
-    def item(self, row: int) -> QtWidgets.QTreeWidgetItem | None:
-        """Return a materialized item without populating lazy branches."""
-        items = self._flattened_items()
-        if not 0 <= row < len(items):
-            return None
-        return items[row]
-
-    def conceptual_item(self, row: int) -> QtWidgets.QTreeWidgetItem | None:
-        """Return a conceptual row, materializing its branch as needed."""
-        if row < 0:
-            return None
-        offset = 0
-        for top_level_row in range(self.topLevelItemCount()):
-            item = self.topLevelItem(top_level_row)
-            if item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._item_at_row(item, row, offset)
-            if found is not None:
-                return found
-        return None
-
-    def row(self, item: QtWidgets.QTreeWidgetItem) -> int:
-        """Return the materialized row without populating lazy branches."""
-        return self.display_order(item)
-
-    def conceptual_row(self, item: QtWidgets.QTreeWidgetItem) -> int:
-        """Return the conceptual row, materializing lazy row data as needed."""
-        offset = 0
-        for top_level_row in range(self.topLevelItemCount()):
-            top_level_item = self.topLevelItem(top_level_row)
-            if top_level_item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._conceptual_row_for_item(
-                top_level_item,
-                item,
-                offset,
-            )
-            if found is not None:
-                return found
-        return -1
-
-    def display_order(self, item: QtWidgets.QTreeWidgetItem) -> int:
-        try:
-            return self._flattened_items().index(item)
-        except ValueError:
-            return -1
-
-    @staticmethod
-    def _row_children(row: object) -> tuple[object, ...]:
-        materialized_children = getattr(row, "materialized_children", None)
-        if callable(materialized_children):
-            return tuple(materialized_children())
-        children = getattr(row, "children", ())
-        return tuple(children) if isinstance(children, tuple) else ()
-
-    @classmethod
-    def _conceptual_row_count(cls, row: object) -> int:
-        return 1 + sum(
-            cls._conceptual_row_count(child) for child in cls._row_children(row)
-        )
-
-    @classmethod
-    def _conceptual_item_count(
-        cls,
-        item: QtWidgets.QTreeWidgetItem,
-    ) -> int:
-        row = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-        if row is not None:
-            return cls._conceptual_row_count(row)
-        count = 1
-        for index in range(item.childCount()):
-            child = item.child(index)
-            if child is not None:  # pragma: no branch - valid Qt row
-                count += cls._conceptual_item_count(child)
-        return count
-
-    def _item_at_row(
-        self,
-        item: QtWidgets.QTreeWidgetItem,
-        target: int,
-        offset: int,
-    ) -> tuple[QtWidgets.QTreeWidgetItem | None, int]:
-        if offset == target:
-            return item, offset + 1
-        offset += 1
-        row = item.data(0, _METADATA_DERIVATION_ROW_ROLE)
-        row_children = self._row_children(row)
-        if row_children:
-            for child_index, child_row in enumerate(row_children):
-                child_count = self._conceptual_row_count(child_row)
-                if target < offset + child_count:
-                    self._populate_item_children(item)
-                    child_item = item.child(child_index)
-                    if child_item is None:  # pragma: no cover - invalid Qt tree state
-                        return None, offset + child_count
-                    return self._item_at_row(child_item, target, offset)
-                offset += child_count
-            return None, offset
-        for child_index in range(item.childCount()):
-            child_item = item.child(child_index)
-            if child_item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._item_at_row(child_item, target, offset)
-            if found is not None:
-                return found, offset
-        return None, offset
-
-    def _conceptual_row_for_item(
-        self,
-        current: QtWidgets.QTreeWidgetItem,
-        target: QtWidgets.QTreeWidgetItem,
-        offset: int,
-    ) -> tuple[int | None, int]:
-        if current is target:
-            return offset, offset + 1
-        offset += 1
-        row = current.data(0, _METADATA_DERIVATION_ROW_ROLE)
-        row_children = self._row_children(row)
-        if row_children:
-            for child_index, child_row in enumerate(row_children):
-                child_item = current.child(child_index)
-                if child_item is None:
-                    offset += self._conceptual_row_count(child_row)
-                    continue
-                found, offset = self._conceptual_row_for_item(
-                    child_item,
-                    target,
-                    offset,
-                )
-                if found is not None:
-                    return found, offset
-            return None, offset
-        for child_index in range(current.childCount()):
-            child_item = current.child(child_index)
-            if child_item is None:  # pragma: no cover - invalid Qt tree state
-                continue
-            found, offset = self._conceptual_row_for_item(
-                child_item,
-                target,
-                offset,
-            )
-            if found is not None:
-                return found, offset
-        return None, offset
 
     def keyPressEvent(self, event: QtGui.QKeyEvent | None) -> None:
         if event is None:
@@ -497,6 +426,89 @@ class _ElidedValueLabel(QtWidgets.QLabel):
         if self.indent() > 0:
             padding += self.indent()
         return self.fontMetrics().horizontalAdvance("m" * self._SIZE_HINT_EMS) + padding
+
+
+class _ProvenancePage(QtWidgets.QWidget):
+    """Show the selected result, its inputs and its editable steps."""
+
+    def __init__(self, parent: QtWidgets.QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("managerProvenancePage")
+        self.fit_timer = QtCore.QTimer(self)
+        self.fit_timer.setSingleShot(True)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(7, 10, 7, 6)
+        layout.setSpacing(8)
+        self.summary = QtWidgets.QWidget(self)
+        summary = QtWidgets.QVBoxLayout(self.summary)
+        summary.setContentsMargins(0, 0, 0, 0)
+        summary.setSpacing(8)
+        title_bar = QtWidgets.QHBoxLayout()
+        self.title = _ElidedValueLabel(parent=self.summary)
+        font = self.title.font()
+        font.setWeight(QtGui.QFont.Weight.DemiBold)
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * 1.1)
+        self.title.setFont(font)
+        title_bar.addWidget(self.title, 1)
+        self.status = _ElidedValueLabel(parent=self.summary)
+        title_bar.addWidget(self.status, 1)
+        self.status.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        self.update_button = QtWidgets.QPushButton("Update", self.summary)
+        self.update_button.setToolTip(
+            "Recalculate with the current inputs in the Manager."
+        )
+        summary.addLayout(title_bar)
+        source_bar = QtWidgets.QHBoxLayout()
+        self.sources = QtWidgets.QLabel(self.summary)
+        self.sources.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.sources.setTextInteractionFlags(
+            QtCore.Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self.sources.setWordWrap(True)
+        self.sources.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        source_bar.addWidget(self.sources, 1)
+        source_bar.addWidget(self.update_button)
+        summary.addLayout(source_bar)
+        layout.addWidget(self.summary)
+        self.steps = _MetadataDerivationListWidget(self)
+        self.steps.setObjectName("metadata_derivation_list")
+        self.steps.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self.steps.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
+        self.steps.setHorizontalScrollBarPolicy(
+            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.steps.setVerticalScrollMode(
+            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
+        )
+        layout.addWidget(self.steps, 1)
+
+        self.auto_check = QtWidgets.QCheckBox(self)
+        self.auto_check.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred
+        )
+        layout.addWidget(self.auto_check)
+        self.clear_summary()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit_timer.start(0)
+
+    def set_status(self, message: str, changed: bool) -> None:
+        self.status.set_full_text(
+            ("●  " if changed else "✓  ") + message if message else ""
+        )
+        self.status.setVisible(bool(message))
+
+    def clear_summary(self) -> None:
+        self.summary.hide()
+        self.auto_check.hide()
 
 
 class _LoadSourceDetailsDialog(QtWidgets.QDialog):
@@ -1365,17 +1377,6 @@ def _window_title_with_modified_placeholder(title: object) -> str:
     if sys.platform == "darwin":
         return title
     return f"{title}[*]"
-
-
-_manager_instance: ImageToolManager | None = None
-"""Reference to the running manager instance."""
-
-_always_use_socket: bool = False
-"""Internal flag to use sockets within same process for test coverage."""
-
-
-class ItoolManagerParseError(Exception):
-    """Raised when the data received from the client cannot be parsed."""
 
 
 def _curve_preview_data(

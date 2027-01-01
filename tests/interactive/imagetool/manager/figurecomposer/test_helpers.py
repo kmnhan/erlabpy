@@ -1249,12 +1249,7 @@ def test_figure_composer_editor_control_adapters_cover_mixed_states(qtbot) -> No
 
     edit = QtWidgets.QLineEdit(parent)
     line_adapter = _editor_controls.LineEditControlAdapter(edit)
-    assert line_adapter.mixed_row_widget(mixed=False) is edit
-    mixed_widget = line_adapter.mixed_row_widget(mixed=True, parent=parent)
-    assert (
-        mixed_widget.findChild(QtWidgets.QLabel, "figureComposerMixedValueMarker")
-        is not None
-    )
+    assert line_adapter.widget is edit
     line_adapter.set_mixed(True)
     assert line_adapter.unchanged_mixed()
     edit.setText("edited")

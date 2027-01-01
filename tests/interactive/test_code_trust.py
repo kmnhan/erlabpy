@@ -14,6 +14,7 @@ from qtpy import QtCore, QtWidgets
 import erlab.interactive._code_trust as code_trust
 import erlab.interactive._code_trust._application as _application
 import erlab.interactive._code_trust._notary as _notary
+from erlab._code_trust import CodeTrustEntry, CodeTrustManifest
 from erlab.interactive import _persistence_constants
 from erlab.interactive._code_trust import (
     approve_document_trust,
@@ -29,7 +30,6 @@ from erlab.interactive._code_trust._api import (
     _document_trust_after_save,
     _group_manifest_review_entries,
 )
-from erlab.interactive._code_trust._core import CodeTrustEntry, CodeTrustManifest
 from erlab.interactive._code_trust._locations import (
     document_path_is_trusted,
     validate_trusted_location,
@@ -1439,13 +1439,19 @@ def test_application_does_not_sign_unregistered_manifest_changes(
         assert not document_trust_is_trusted(saved)
     assert signed_manifests == []
 
+    signed = _signed_trust(
+        CodeTrustManifest("test", 1, (_entry(code="first()"), second))
+    )
+    signed.manifest.entries[0].context["enabled"] = False
     saved, signature_stored = _application.save_document_trust(
-        _signed_trust(original),
+        signed,
         original,
         saved_trusted_lineage=True,
     )
 
     assert signature_stored
+    assert saved.execution_identities is signed.execution_identities
+    assert saved.manifest == original
     assert document_trust_is_trusted(saved)
     assert signed_manifests == [original]
 

@@ -6,7 +6,7 @@ import xarray as xr
 from qtpy import QtCore
 
 import erlab.utils.array
-from erlab.interactive.imagetool._provenance._model import FileDataSelection
+from erlab._provenance._model import FileDataSelection
 from erlab.interactive.imagetool.slicer import (
     ArraySlicer,
     _display_safe_float,
@@ -929,8 +929,9 @@ def test_selection_plan_averages_all_hidden_binned_dimensions(qtbot) -> None:
 
 
 @pytest.mark.parametrize("width", [1, 3])
+@pytest.mark.parametrize("side_cut", [False, True])
 def test_nonuniform_plot_selection_replays_displayed_bin(
-    qtbot, manager_context, tmp_path, width
+    qtbot, manager_context, tmp_path, width, side_cut
 ) -> None:
     data = xr.DataArray(
         np.arange(60.0).reshape(3, 4, 5),
@@ -957,19 +958,33 @@ def test_nonuniform_plot_selection_replays_displayed_bin(
     qtbot.addWidget(tool)
     tool.slicer_area.set_index(axis=2, value=2, cursor=0)
     tool.slicer_area.set_bin(axis=2, value=width, cursor=0)
-    image = tool.slicer_area.images[0]
     expected = data.isel(z=2) if width == 1 else data.isel(z=slice(1, 4)).qsel.mean("z")
+    if side_cut:
+        tool.slicer_area.swap_axes(0, 2)
+        image = tool.slicer_area.images[2]
+        expected = expected.transpose("y", "x")
+    else:
+        image = tool.slicer_area.main_image
     source_spec = image.make_tool_source_spec()
     xr.testing.assert_identical(image.current_data, expected)
-    xr.testing.assert_identical(
-        source_spec.apply(tool.slicer_area._tool_source_parent_data()), expected
-    )
-    code = image.get_selection_code()
-    namespace = {"data": data}
-    exec(f"selected = {code}", namespace)  # noqa: S102
-    xr.testing.assert_identical(namespace["selected"], expected)
-    assert "z_idx" not in code
+    xr.testing.assert_identical(source_spec.apply(data), expected)
+    slicer = tool.array_slicer
+    for code in (
+        image.get_selection_code(),
+        "data" + slicer.qsel_code(0, image.display_axis),
+        "data" + slicer.isel_code(0, image.display_axis),
+    ):
+        namespace = {"data": data}
+        exec(f"selected = {code}", namespace)  # noqa: S102
+        xr.testing.assert_identical(namespace["selected"], expected)
+        assert "z_idx" not in code
     assert "z_idx" not in source_spec.model_dump_json()
+    derivative_spec, derivative = image._tool_selection(transpose=True)
+    xr.testing.assert_identical(derivative, expected.T)
+    xr.testing.assert_identical(derivative_spec.apply(data), expected.T)
+    assert sum(op.op == "transpose" for op in derivative_spec.operations) == int(
+        not side_cut
+    )
 
     with manager_context() as manager:
         manager.add_imagetool(tool, show=False)

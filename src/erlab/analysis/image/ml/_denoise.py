@@ -19,6 +19,8 @@ import numpy as np
 import scipy
 import xarray as xr
 
+import erlab
+
 if typing.TYPE_CHECKING:
     from collections.abc import Hashable, Iterator, Mapping
 
@@ -195,28 +197,43 @@ def _dimension_coordinate(
     return xr.DataArray(centers, dims=(dim,), attrs=attrs)
 
 
-def _output_coordinates(
-    data: xr.DataArray, sizes: "Mapping[str, int]", restore_size: bool
-) -> dict["Hashable", xr.DataArray]:
-    """Build the coordinates of the denoised array.
-
-    The selected dimension coordinates are always validated, even when
-    ``restore_size`` is true and the original coordinates are returned unchanged.
-    Otherwise they are resampled to ``sizes``, and auxiliary coordinates that
-    depend on a resized axis are dropped with a warning.
-    """
-    resized_dims = {dim for dim, size in sizes.items() if data.sizes[dim] != size}
-
+def _processing_grid(
+    data: xr.DataArray, along: str, resize: int | tuple[int, int]
+) -> tuple[dict[str, int], dict["Hashable", xr.DataArray]]:
+    """Check the model plane and its pixel centers without starting inference."""
+    if not isinstance(data, xr.DataArray):
+        raise TypeError("data must be an xarray.DataArray.")
+    if data.ndim < 2 or data.dtype.kind != "f":
+        raise TypeError("data must be a floating-point xarray.DataArray with >=2 dims.")
+    if not isinstance(along, str):
+        raise TypeError("along must be a dimension name.")
+    if along == "eV":
+        raise ValueError("along must be different from the energy dimension 'eV'.")
+    if "eV" not in data.dims or along not in data.dims:
+        raise ValueError(f"data must contain the 'eV' and {along!r} dimensions.")
+    if min(data.shape) == 0:
+        raise ValueError("data must be nonempty.")
+    sizes = dict(zip(("eV", along), _parse_shape(resize), strict=True))
     coords: dict[Hashable, xr.DataArray] = {}
     for dim, size in sizes.items():
         if dim in data.coords:
             coords[dim] = _dimension_coordinate(
-                data.coords[dim], dim, size, dim in resized_dims
+                data.coords[dim], dim, size, data.sizes[dim] != size
             )
+    return sizes, coords
 
+
+def _output_coordinates(
+    data: xr.DataArray,
+    sizes: "Mapping[str, int]",
+    coords: dict["Hashable", xr.DataArray],
+    restore_size: bool,
+) -> dict["Hashable", xr.DataArray]:
+    """Restore the original coordinates or retain the processing grid."""
     if restore_size:
         return {name: coord.copy(deep=True) for name, coord in data.coords.items()}
 
+    resized_dims = {dim for dim, size in sizes.items() if data.sizes[dim] != size}
     dropped = []
     for name, coord in data.coords.items():
         if name in sizes:
@@ -621,10 +638,8 @@ def denoise(
         finite, and each slice must have a positive total intensity. Numeric coordinates
         on the two selected dimensions must be uniformly spaced; non-numeric ones are
         allowed only on axes that are not resized. Coordinates on other dimensions are
-        kept unchanged. Dask-backed arrays stay lazy. Each selected dimension must be
-        contained in one chunk; other dimensions can be split across chunks. For
-        example, use ``data.chunk({"eV": -1, "alpha": -1, "beta": 1})`` for one slice
-        per chunk.
+        kept unchanged. Dask-backed arrays stay lazy. Denoising joins chunks along
+        the two selected dimensions and keeps the other dimensions split as supplied.
     resize : int or (int, int), default (300, 300)
         Processing grid as ``(energy_pixels, along_pixels)``, independent of the input
         dimension order. An int means a square grid.
@@ -678,18 +693,7 @@ def denoise(
     The first use of each configuration can take longer for compilation and device
     preparation.
     """
-    if not isinstance(data, xr.DataArray):
-        raise TypeError("data must be an xarray.DataArray.")
-    if data.ndim < 2 or data.dtype.kind != "f":
-        raise TypeError("data must be a floating-point xarray.DataArray with >=2 dims.")
-    if not isinstance(along, str):
-        raise TypeError("along must be a dimension name.")
-    if along == "eV":
-        raise ValueError("along must be different from the energy dimension 'eV'.")
-    core_dims = ("eV", along)
-    if any(dim not in data.dims for dim in core_dims):
-        raise ValueError(f"data must contain the 'eV' and {along!r} dimensions.")
-    shape = _parse_shape(resize)
+    sizes, grid = _processing_grid(data, along, resize)
     if not all(_is_bool(flag) for flag in (tta, restore_scale, restore_size)):
         raise TypeError("tta, restore_scale, and restore_size must be booleans.")
     if not _is_int(num_threads) or num_threads < 0:
@@ -697,11 +701,9 @@ def denoise(
     if provider not in ("auto", "cpu", "cuda", "coreml"):
         raise ValueError("provider must be 'auto', 'cpu', 'cuda', or 'coreml'.")
 
-    if min(data.shape) == 0:
-        raise ValueError("data must be nonempty.")
-
-    sizes = dict(zip(core_dims, shape, strict=True))
-    coords = _output_coordinates(data, sizes, restore_size=bool(restore_size))
+    core_dims = ("eV", along)
+    shape = sizes["eV"], sizes[along]
+    coords = _output_coordinates(data, sizes, grid, restore_size=bool(restore_size))
     model_file = (
         None if model_path is None else pathlib.Path(model_path).expanduser().resolve()
     )
@@ -710,14 +712,13 @@ def denoise(
         for dim, size in sizes.items()
         if not restore_size and data.sizes[dim] != size
     }
-    result = xr.apply_ufunc(
+    result = erlab.utils.array._apply_parallel_ufunc(
         _denoise_2d,
         xr.Variable(data.dims, data.data),
         input_core_dims=[core_dims],
         output_core_dims=[core_dims],
         exclude_dims=resized_dims,
         vectorize=True,
-        dask="parallelized",
         output_dtypes=[np.float64],
         dask_gufunc_kwargs={
             "output_sizes": {
@@ -746,9 +747,10 @@ def denoise(
         denoising_restore_size=int(restore_size),
         denoising_provider=provider,
     )
-    return xr.DataArray(
+    denoised = xr.DataArray(
         result,
         coords=coords,
         attrs=attrs,
         name="denoised" if data.name is None else f"{data.name}_denoised",
     ).transpose(*data.dims)
+    return erlab.utils.array._match_coordinate_chunks(denoised)

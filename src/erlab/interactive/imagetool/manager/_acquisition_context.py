@@ -12,122 +12,30 @@ import pydantic
 from qtpy import QtCore, QtGui, QtWidgets
 
 import erlab
+from erlab._provenance._metadata import (
+    AcquisitionContextField,
+    ContextResolution,
+    MetadataFieldKind,
+)
 from erlab.interactive._figurecomposer._ui._panel_controls import _step_toolbar_button
 from erlab.interactive._figurecomposer._ui._reorder_list import ReorderList
-from erlab.interactive.imagetool._provenance._model import (
-    ToolProvenanceOperation,
-    decode_provenance_value,
-    encode_provenance_value,
-    full_data,
-)
-from erlab.interactive.imagetool._provenance._operations import (
-    AssignAttrsOperation,
-    AssignScalarCoordOperation,
-)
 from erlab.interactive.imagetool.manager._metadata_editor import (
     _parse_typed_value,
     _value_text,
     _value_type_name,
-    _values_equal,
 )
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Hashable, Iterable, Sequence
+    from collections.abc import Iterable
 
     import xarray as xr
 
     from erlab.interactive.imagetool.manager._mainwindow import ImageToolManager
 
 
-_ContextFieldKind = typing.Literal["coordinate", "attribute"]
-_ContextStatus = typing.Literal["add", "replace", "identical", "keep"]
-
-
-class AcquisitionContextField(pydantic.BaseModel):
-    """One reusable coordinate or attribute assignment."""
-
-    kind: _ContextFieldKind
-    name: str
-    value: typing.Any
-    replace_existing: bool = False
-
-    model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
-
-    @pydantic.field_validator("name")
-    @classmethod
-    def _validate_name(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Field names cannot be empty.")
-        return value
-
-    @pydantic.model_validator(mode="after")
-    def _validate_value(self) -> typing.Self:
-        decoded = self.decoded_value
-        if (
-            self.kind == "coordinate"
-            and getattr(decoded, "ndim", None) != 0
-            and not isinstance(decoded, str | bytes)
-        ):
-            try:
-                iter(decoded)
-            except TypeError:
-                pass
-            else:
-                raise ValueError("Coordinates require a scalar value.")
-        try:
-            json.dumps(self.value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "Field values must have a stable serializable representation."
-            ) from exc
-        return self
-
-    @classmethod
-    def from_value(
-        cls,
-        *,
-        kind: _ContextFieldKind,
-        name: str,
-        value: typing.Any,
-        replace_existing: bool = False,
-    ) -> typing.Self:
-        return cls(
-            kind=kind,
-            name=name,
-            value=encode_provenance_value(value),
-            replace_existing=replace_existing,
-        )
-
-    @property
-    def decoded_value(self) -> typing.Any:
-        return decode_provenance_value(self.value)
-
-    @property
-    def key(self) -> tuple[_ContextFieldKind, str]:
-        return self.kind, self.name
-
-    def with_value(self, value: typing.Any) -> typing.Self:
-        return type(self).from_value(
-            kind=self.kind,
-            name=self.name,
-            value=value,
-            replace_existing=self.replace_existing,
-        )
-
-    def operation(self) -> ToolProvenanceOperation:
-        value = self.decoded_value
-        if self.kind == "attribute":
-            return AssignAttrsOperation(attrs={self.name: value})
-        return AssignScalarCoordOperation(coord_name=self.name, value=value)
-
-    def display_type(self) -> str:
-        if self.kind == "attribute":
-            return _value_type_name(self.decoded_value)
-        return f"Scalar {_value_type_name(self.decoded_value)}"
-
-    def display_value(self) -> str:
-        return _value_text(self.decoded_value)
+def _context_type(field: AcquisitionContextField) -> str:
+    name = _value_type_name(field.decoded_value)
+    return name if field.kind == "attribute" else f"Scalar {name}"
 
 
 class AcquisitionContextState(pydantic.BaseModel):
@@ -156,29 +64,6 @@ class AcquisitionContextState(pydantic.BaseModel):
         if len(keys) != len(set(keys)):
             raise ValueError("Acquisition context field names must be unique by kind.")
         return self
-
-
-@dataclasses.dataclass(frozen=True)
-class ContextResolution:
-    operations: tuple[ToolProvenanceOperation, ...]
-    statuses: tuple[_ContextStatus, ...]
-    errors: tuple[str, ...] = ()
-
-    @property
-    def added(self) -> int:
-        return self.statuses.count("add")
-
-    @property
-    def replaced(self) -> int:
-        return self.statuses.count("replace")
-
-    @property
-    def identical(self) -> int:
-        return self.statuses.count("identical")
-
-    @property
-    def kept(self) -> int:
-        return self.statuses.count("keep")
 
 
 @dataclasses.dataclass
@@ -272,7 +157,7 @@ class _ContextFieldDialog(QtWidgets.QDialog):
     @QtCore.Slot()
     def accept(self) -> None:
         try:
-            kind = typing.cast("_ContextFieldKind", self.kind_combo.currentData())
+            kind = typing.cast("MetadataFieldKind", self.kind_combo.currentData())
             value = _parse_typed_value(
                 self.type_combo.currentText(), self.value_edit.text()
             )
@@ -345,7 +230,7 @@ class _ContextSourcePickerDialog(QtWidgets.QDialog):
     def _add_picker_item(
         self, parent: QtWidgets.QTreeWidgetItem, field: AcquisitionContextField
     ) -> None:
-        item = QtWidgets.QTreeWidgetItem([field.name, field.display_value()])
+        item = QtWidgets.QTreeWidgetItem([field.name, _value_text(field.decoded_value)])
         item.setFlags(
             item.flags()
             | QtCore.Qt.ItemFlag.ItemIsUserCheckable
@@ -537,8 +422,8 @@ class AcquisitionContextDialog(QtWidgets.QDialog):
             values = (
                 "Coordinate" if field.kind == "coordinate" else "Attribute",
                 field.name,
-                field.display_type(),
-                field.display_value(),
+                _context_type(field),
+                _value_text(field.decoded_value),
                 "Replace" if field.replace_existing else "Keep",
             )
             item = QtWidgets.QTreeWidgetItem(values)
@@ -748,7 +633,8 @@ class _AcquisitionContextController(QtCore.QObject):
         button.setToolTip(
             "Applied automatically when loading data from files\n"
             + "\n".join(
-                f"{field.name}: {field.display_value()}" for field in state.fields
+                f"{field.name}: {_value_text(field.decoded_value)}"
+                for field in state.fields
             )
         )
 
@@ -756,71 +642,3 @@ class _AcquisitionContextController(QtCore.QObject):
     def show_editor(self) -> None:
         dialog = AcquisitionContextDialog(self.manager, self)
         dialog.exec()
-
-    def resolve(
-        self,
-        data: xr.DataArray,
-        fields: Sequence[AcquisitionContextField] | None = None,
-    ) -> ContextResolution:
-        if fields is None:
-            fields = self.state.fields
-        operations: list[ToolProvenanceOperation] = []
-        attrs: dict[Hashable, typing.Any] = {}
-        statuses: list[_ContextStatus] = []
-        errors: list[str] = []
-        for field in fields:
-            try:
-                desired = field.decoded_value
-                if field.kind == "coordinate":
-                    present = field.name in data.coords
-                    if present:
-                        coord = data.coords[field.name]
-                        current = coord.values[()] if coord.ndim == 0 else coord.values
-                    else:
-                        current = None
-                else:
-                    present = field.name in data.attrs
-                    current = data.attrs.get(field.name)
-                if present and _values_equal(current, desired):
-                    statuses.append("identical")
-                    continue
-                if present and not field.replace_existing:
-                    statuses.append("keep")
-                    continue
-                operation = field.operation()
-                operation.apply(data)
-                if field.kind == "attribute":
-                    attrs[field.name] = desired
-                else:
-                    if attrs:
-                        operations.append(AssignAttrsOperation(attrs=attrs))
-                        attrs = {}
-                    operations.append(operation)
-                statuses.append("replace" if present else "add")
-            except Exception as exc:
-                errors.append(f"{field.name}: {exc}")
-        if errors:
-            return ContextResolution((), tuple(statuses), tuple(errors))
-        if attrs:
-            operations.append(AssignAttrsOperation(attrs=attrs))
-        if operations:
-            try:
-                processed = full_data(*operations).apply(data)
-                erlab.interactive.imagetool.slicer.ArraySlicer.preflight_array(
-                    processed
-                )
-            except Exception as exc:
-                return ContextResolution((), tuple(statuses), (str(exc),))
-        return ContextResolution(tuple(operations), tuple(statuses))
-
-    def apply_to_file_data(
-        self, data: xr.DataArray
-    ) -> tuple[xr.DataArray, tuple[ToolProvenanceOperation, ...], ContextResolution]:
-        state = self.state
-        if not state.enabled or not state.fields:
-            return data, (), ContextResolution((), ())
-        resolution = self.resolve(data, state.fields)
-        if resolution.errors or not resolution.operations:
-            return data, (), resolution
-        processed = full_data(*resolution.operations).apply(data).rename(data.name)
-        return processed, resolution.operations, resolution

@@ -10,7 +10,7 @@ interfaces. Most can be opened from ImageTool or from Python.
 | {doc}`ktool` | Configure, preview, and apply momentum conversion to ARPES data |
 | {doc}`dtool` | Visualize dispersive data with derivative-based methods |
 | {doc}`dntool` | ML-based denoising |
-| {doc}`goldtool` | Fit Fermi edges in reference spectra and create energy and angle corrections |
+| {doc}`goldtool` | Fit the Fermi edge of a metallic reference and correct the energy scale as a function of angle |
 | {doc}`ftool` | Fit one- and two-dimensional data interactively with lmfit models |
 | {doc}`restool` | Fit a resolution-broadened Fermi–Dirac EDC to estimate energy resolution |
 | {doc}`meshtool` | Detect and remove grid-like mesh artifacts from fixed-mode ARPES data |

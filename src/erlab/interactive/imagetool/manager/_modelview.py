@@ -39,7 +39,6 @@ _RowBadgeKind = typing.Literal[
     "link",
     "watched",
     "tool_type",
-    "source_status",
     "dependency_status",
 ]
 
@@ -189,17 +188,11 @@ class _ImageToolWrapperItemDelegate(QtWidgets.QStyledItemDelegate):
                         option, child_node
                     )
                     icon_edge = self._right_badge_edge(dask_rect, link_rect)
-                    status_rect, _, _ = self._compute_child_status_info(
+                    status_rect, _, _ = self._compute_dependency_status_info(
                         option,
                         child_node,
                         right_edge=icon_edge,
                     )
-                    if status_rect is None:
-                        status_rect, _, _ = self._compute_dependency_status_info(
-                            option,
-                            child_node,
-                            right_edge=icon_edge,
-                        )
                     right_badge_rect = self._leftmost_rect(
                         status_rect, dask_rect, link_rect
                     )
@@ -610,19 +603,13 @@ class _ImageToolWrapperItemDelegate(QtWidgets.QStyledItemDelegate):
             )
             _, dask_rect, link_rect, _ = self._compute_icons_info(option, child_node)
             icon_edge = self._right_badge_edge(dask_rect, link_rect)
-            status_rect, status_text, status_color = self._compute_child_status_info(
-                option,
-                child_node,
-                right_edge=icon_edge,
-            )
-            if status_rect is None:
-                status_rect, status_text, status_color = (
-                    self._compute_dependency_status_info(
-                        option,
-                        child_node,
-                        right_edge=icon_edge,
-                    )
+            status_rect, status_text, status_color = (
+                self._compute_dependency_status_info(
+                    option,
+                    child_node,
+                    right_edge=icon_edge,
                 )
+            )
 
         if type_rect and type_text and type_color:
             self._paint_tool_type_badge(
@@ -802,37 +789,6 @@ class _ImageToolWrapperItemDelegate(QtWidgets.QStyledItemDelegate):
         rect = QtCore.QRect(option.rect.left(), rect_y, badge_width, rect_size)
         return rect, text, option.palette.color(QtGui.QPalette.ColorRole.Text)
 
-    def _compute_child_status_info(
-        self,
-        option: QtWidgets.QStyleOptionViewItem,
-        child_node: _ManagedWindowNode,
-        *,
-        right_edge: int | None = None,
-    ) -> tuple[QtCore.QRect | None, str | None, QtGui.QColor | None]:
-        match child_node.source_state:
-            case "stale":
-                text = "Stale"
-                color = QtGui.QColor("#b26a00")
-            case "unavailable":
-                text = "Unavailable"
-                color = QtGui.QColor("#b24444")
-            case "fresh" if child_node.source_auto_update:
-                text = "Auto"
-                color = QtGui.QColor("#59636e")
-            case _:
-                return None, None, None
-
-        rect_size = self.icon_size + 2 * self.icon_inner_pad
-        rect_y = option.rect.center().y() - (rect_size // 2)
-        badge_font = self._scaled_font(option.font, self.child_status_font_scale)
-        badge_width = (
-            self._text_width(badge_font, text) + self.child_status_rect_hpad * 2
-        )
-        if right_edge is None:
-            right_edge = option.rect.right()
-        rect_x = right_edge - badge_width - self.icon_right_pad
-        return QtCore.QRect(rect_x, rect_y, badge_width, rect_size), text, color
-
     def _compute_dependency_status_info(
         self,
         option: QtWidgets.QStyleOptionViewItem,
@@ -840,15 +796,12 @@ class _ImageToolWrapperItemDelegate(QtWidgets.QStyledItemDelegate):
         *,
         right_edge: int | None = None,
     ) -> tuple[QtCore.QRect | None, str | None, QtGui.QColor | None]:
-        match self.manager.dependency_status_for_uid(node.uid):
-            case "changed":
-                text = "Changed"
-                color = QtGui.QColor("#8a6d00")
-            case "missing":
-                text = "Missing"
-                color = QtGui.QColor("#59636e")
-            case _:
-                return None, None, None
+        text = self.manager.dependency_status_badge_for_uid(node.uid)
+        if text is None:
+            return None, None, None
+        color = QtGui.QColor(
+            {"Stale": "#b26a00", "Unavailable": "#b24444"}.get(text, "#59636e")
+        )
 
         rect_size = self.icon_size + 2 * self.icon_inner_pad
         rect_y = option.rect.center().y() - (rect_size // 2)
@@ -998,18 +951,11 @@ class _ImageToolWrapperItemDelegate(QtWidgets.QStyledItemDelegate):
 
         _, dask_rect, link_rect, _ = self._compute_icons_info(option, child_node)
         icon_edge = self._right_badge_edge(dask_rect, link_rect)
-        status_rect, _, _ = self._compute_child_status_info(
+        status_rect, _, _ = self._compute_dependency_status_info(
             option,
             child_node,
             right_edge=icon_edge,
         )
-        source_status = status_rect is not None
-        if status_rect is None:
-            status_rect, _, _ = self._compute_dependency_status_info(
-                option,
-                child_node,
-                right_edge=icon_edge,
-            )
         if dask_rect is not None and dask_rect.contains(pos):
             tooltip = (
                 "Dask-backed data. Click to open Dask and chunk controls."
@@ -1028,27 +974,10 @@ class _ImageToolWrapperItemDelegate(QtWidgets.QStyledItemDelegate):
 
         if status_rect is None or not status_rect.contains(pos):
             return None
-        if not source_status:
-            tooltip = self.manager.dependency_status_tooltip_for_uid(child_node.uid)
-            if tooltip is None:
-                return None
-            return _RowBadge("dependency_status", status_rect, tooltip)
-
-        match child_node.source_state:
-            case "stale":
-                tooltip = (
-                    "Stale. Click to update this tool from the latest compatible data."
-                )
-            case "unavailable":
-                tooltip = (
-                    "Unavailable. Click to review why this tool cannot update from the "
-                    "current data."
-                )
-            case _:
-                tooltip = (
-                    "Automatic updates enabled. Click to configure automatic updates."
-                )
-        return _RowBadge("source_status", status_rect, tooltip)
+        tooltip = self.manager.dependency_status_tooltip_for_uid(child_node.uid)
+        if tooltip is None:
+            return None
+        return _RowBadge("dependency_status", status_rect, tooltip)
 
     def eventFilter(
         self, obj: QtCore.QObject | None = None, event: QtCore.QEvent | None = None
@@ -1214,20 +1143,6 @@ class _ImageToolWrapperItemModel(QtCore.QAbstractItemModel):
         )
         self._childtool_uids(parent_wrapper)
         return self._visible_child_row_cache[parent_uid].get(uid)
-
-    def _childtool_uid(
-        self,
-        row_index: QtCore.QModelIndex | int,
-        parent_wrapper: _ImageToolWrapper | str,
-    ) -> str:
-        if isinstance(row_index, QtCore.QModelIndex):
-            row_index = row_index.row()
-        return self._childtool_uids(parent_wrapper)[row_index]
-
-    def _childtool(
-        self, row_index: QtCore.QModelIndex, parent_wrapper: _ImageToolWrapper | str
-    ) -> _ManagedWindowNode:
-        return self.manager._child_node(self._childtool_uid(row_index, parent_wrapper))
 
     def _row_index(self, index_or_uid: int | str) -> QtCore.QModelIndex:
         """Get the corresponding QModelIndex for a parent index or child UID."""
@@ -1683,25 +1598,6 @@ class _ImageToolWrapperItemModel(QtCore.QAbstractItemModel):
                 output.append(uid)
         return tuple(output)
 
-    @staticmethod
-    def _contiguous_runs(rows: list[int]) -> list[tuple[int, int]]:
-        """Convert sorted rows to list of (start, length).
-
-        Example: [2,3,4,7,8] -> [(2,3), (7,2)]
-        """
-        runs: list[tuple[int, int]] = []
-        if not rows:
-            return runs
-        start = prev = rows[0]
-        for r in rows[1:]:
-            if r == prev + 1:
-                prev = r
-                continue
-            runs.append((start, prev - start + 1))
-            start = prev = r
-        runs.append((start, prev - start + 1))
-        return runs
-
     def canDropMimeData(
         self,
         data: QtCore.QMimeData | None,
@@ -2139,25 +2035,18 @@ class _ImageToolWrapperTreeView(QtWidgets.QTreeView):
             case "tool_type":
                 if isinstance(node, str):
                     self._model.manager.show_childtool(node)
-            case "source_status":
-                if isinstance(node, str):
-                    try:
-                        child_node = self._model.manager._child_node(node)
-                    except KeyError:
-                        return
-                    child_node.show_source_update_dialog(parent=self._model.manager)
             case "dependency_status":
-                if isinstance(node, _ImageToolWrapper):
-                    target: int | str | None = node.index
-                elif isinstance(node, str):
-                    target = node
-                else:
-                    target = None
-                if target is None:
-                    return
-                self._model.manager._lineage_controller._show_dependency_reload_dialog(
-                    target
+                target = (
+                    node
+                    if isinstance(node, _ImageToolWrapper)
+                    else (
+                        self._model.manager._tool_graph.nodes.get(node)
+                        if isinstance(node, str)
+                        else None
+                    )
                 )
+                if target is not None:
+                    target.show_source_update_dialog(parent=self._model.manager)
 
     def _show_dask_badge_menu(
         self,
@@ -2244,13 +2133,6 @@ class _ImageToolWrapperTreeView(QtWidgets.QTreeView):
             if tool_idx == index:  # pragma: no branch
                 self._model.remove_rows(i, 1)
                 break
-
-    def clear_imagetools(self) -> None:
-        """Clear all top-level ImageTool rows in a single model reset."""
-        self.clearSelection()
-        self._model.beginResetModel()
-        self._model.manager._tool_graph.clear_root_order()
-        self._model.endResetModel()
 
     @contextlib.contextmanager
     def bulk_remove_reset(self, root_indices: Iterable[int]) -> Iterator[None]:

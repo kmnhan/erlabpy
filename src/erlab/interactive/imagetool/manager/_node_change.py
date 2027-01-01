@@ -11,9 +11,7 @@ class _ManagedNodeChange(enum.Flag):
     """Cross-component state derived from a managed node."""
 
     NONE = 0
-    # Rebuild this node's reverse dependency-index entries when the manager is idle.
-    DEPENDENCY_INDEX = enum.auto()
-    # Refresh the visible provenance status after dependency indexing completes.
+    # Refresh the visible provenance status.
     PROVENANCE_DISPLAY = enum.auto()
     # Refresh labels and collection placement derived from the node.
     PRESENTATION = enum.auto()
@@ -25,4 +23,3 @@ class _ManagedNodeChange(enum.Flag):
     DERIVATION = enum.auto()
     # Refresh nodes whose displayed status or labels refer to this node.
     DEPENDENTS = enum.auto()
-    PROVENANCE = DEPENDENCY_INDEX | PROVENANCE_DISPLAY

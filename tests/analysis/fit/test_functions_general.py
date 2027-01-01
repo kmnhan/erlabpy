@@ -335,10 +335,11 @@ def test_fermi_dirac_broad_supports_dask_scalar_dataarray_param_with_numpy_x() -
     )
 
 
-def test_fermi_dirac_broad_supports_dask_dataarray_inputs() -> None:
+@pytest.mark.parametrize("chunk_size", [-1, 10])
+def test_fermi_dirac_broad_supports_dask_dataarray_inputs(chunk_size) -> None:
     x_vals = np.linspace(-0.1, 0.1, 31)
     x = xr.DataArray(
-        da.from_array(x_vals, chunks=(x_vals.size,)),
+        da.from_array(x_vals, chunks=(chunk_size,)),
         dims=("eV",),
         coords={"eV": x_vals},
         attrs={"units": "eV"},
@@ -352,7 +353,7 @@ def test_fermi_dirac_broad_supports_dask_dataarray_inputs() -> None:
     result = fermi_dirac_broad(x, center=0.0, temp=temp, resolution=0.01)
 
     assert isinstance(result, xr.DataArray)
-    assert result.chunks is not None
+    assert result.chunksizes["hv"] == (2, 2)
 
     expected = xr.DataArray(
         np.column_stack(
@@ -369,10 +370,11 @@ def test_fermi_dirac_broad_supports_dask_dataarray_inputs() -> None:
     xr.testing.assert_identical(result.compute(), expected)
 
 
-def test_fermi_dirac_broad_supports_dask_x_with_scalar_params() -> None:
+@pytest.mark.parametrize("chunk_size", [-1, 10])
+def test_fermi_dirac_broad_supports_dask_x_with_scalar_params(chunk_size) -> None:
     x_vals = np.linspace(-0.1, 0.1, 31)
     x = xr.DataArray(
-        da.from_array(x_vals, chunks=(x_vals.size,)),
+        da.from_array(x_vals, chunks=(chunk_size,)),
         dims=("eV",),
         coords={"eV": x_vals},
         attrs={"units": "eV"},
@@ -391,35 +393,6 @@ def test_fermi_dirac_broad_supports_dask_x_with_scalar_params() -> None:
             attrs=x.attrs,
         ),
     )
-
-
-def test_fermi_dirac_broad_rejects_split_dask_x_with_scalar_params() -> None:
-    x_vals = np.linspace(-0.1, 0.1, 31)
-    x = xr.DataArray(
-        da.from_array(x_vals, chunks=(10,)),
-        dims=("eV",),
-        coords={"eV": x_vals},
-    )
-
-    with pytest.raises(ValueError, match="multiple chunks"):
-        fermi_dirac_broad(x, center=0.0, temp=20.0, resolution=0.01)
-
-
-def test_fermi_dirac_broad_rejects_split_dask_x_with_dataarray_params() -> None:
-    x_vals = np.linspace(-0.1, 0.1, 31)
-    x = xr.DataArray(
-        da.from_array(x_vals, chunks=(10,)),
-        dims=("eV",),
-        coords={"eV": x_vals},
-    )
-    temp = xr.DataArray(
-        da.from_array(np.array([10.0, 20.0, 30.0, 40.0]), chunks=(2,)),
-        dims=("hv",),
-        coords={"hv": np.array([20.0, 21.0, 22.0, 23.0])},
-    )
-
-    with pytest.raises(ValueError, match="multiple chunks"):
-        fermi_dirac_broad(x, center=0.0, temp=temp, resolution=0.01)
 
 
 def test_fermi_dirac_broad_rejects_param_varying_along_core_dim() -> None:

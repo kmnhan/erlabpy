@@ -8,8 +8,8 @@ import xarray as xr
 from qtpy import QtWidgets
 
 import erlab
-import erlab.interactive.imagetool.manager._widgets as manager_widgets
-from erlab.interactive.imagetool._provenance._model import (
+from erlab._provenance import Follow
+from erlab._provenance._model import (
     DerivationEntry,
     FileLoadSource,
     FileReplayCall,
@@ -23,21 +23,21 @@ from erlab.interactive.imagetool._provenance._model import (
     script,
     selection,
 )
-from erlab.interactive.imagetool._provenance._operations import (
-    AverageOperation,
+from erlab._provenance._operations import (
     IselOperation,
+    QSelAggregationOperation,
     RenameOperation,
     ScriptCodeOperation,
     SortByOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _controller as provenance_edit_controller,
 )
 from erlab.interactive.imagetool.manager._provenance_edit import (
     _files as provenance_edit_files,
 )
-
-from ._common import (
+from tests.interactive.imagetool.manager.provenance._common import (
     _fake_edit_controller,
     _fake_edit_node,
     _manager_provenance_file_spec,
@@ -98,7 +98,7 @@ def test_manager_provenance_file_load_batch_peer_matching(
     source_bound = _fake_edit_node(
         _manager_replay_file_spec(old_dir / "e.h5"),
         uid="source-bound",
-        parent_uid="parent",
+        image_source_uid="parent",
         source_spec=full_data(),
     )
     no_spec = _fake_edit_node(None, uid="no-spec")
@@ -721,7 +721,7 @@ def test_manager_provenance_edit_file_load_source_falls_back_to_source_spec(
         _manager_replay_file_spec(display_path),
         source_spec=full_data(),
         source_display_spec=source_display_spec,
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(node)
     calls: list[
@@ -761,7 +761,7 @@ def test_manager_provenance_edit_file_load_source_prefers_source_spec(
         _manager_replay_file_spec(source_path),
         source_spec=full_data(),
         source_display_spec=source_display_spec,
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(node)
     calls: list[
@@ -803,7 +803,7 @@ def test_manager_provenance_edit_file_load_source_uses_parent_display_spec(
         uid="child",
         source_spec=full_data(),
         source_display_spec=full_data(),
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(
         node,
@@ -847,7 +847,7 @@ def test_manager_provenance_edit_file_load_source_rejects_source_bound_mismatch(
         _manager_replay_file_spec(tmp_path / "child.h5"),
         source_spec=full_data(),
         source_display_spec=full_data(),
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(
         node,
@@ -976,14 +976,14 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     assert not _fake_edit_controller().can_revert_row(row)[0]
 
     node = _fake_edit_node(full_data(IselOperation()))
-    node.parent_uid = "parent"
+    node.image_source_uid = "parent"
     node.source_spec = selection()
     controller = _fake_edit_controller(node)
     assert not controller.can_edit_row(row)[0]
     assert not controller.can_revert_row(row)[0]
 
     nested_parent_history = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         IselOperation(kwargs={"y": 0}),
         start_label="Load parent input",
         seed_code="data_0 = xr.DataArray([[1.0]], dims=['x', 'y'])",
@@ -1008,7 +1008,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     node = _fake_edit_node(
         parent_context,
         source_spec=selection(),
-        parent_uid="parent",
+        image_source_uid="parent",
     )
     controller = _fake_edit_controller(node)
     assert (
@@ -1083,7 +1083,7 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         replay_ref=replay_ref,
     )
     controller = _fake_edit_controller(
-        _fake_edit_node(script_operation_spec, parent_uid="parent")
+        _fake_edit_node(script_operation_spec, image_source_uid="parent")
     )
     assert not controller.can_edit_row(script_row)[0]
 
@@ -1092,12 +1092,19 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
             label="Create derived data",
             code="derived = data_0 + 1.0",
         ),
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Run script",
         active_name="derived",
-        script_inputs=(ScriptInput(name="data_0", label="Input"),),
+        script_inputs=(
+            ScriptInput(
+                name="data_0", label="Input", revision_id="raw", follow_source=False
+            ),
+        ),
     )
     controller = _fake_edit_controller(_fake_edit_node(script_with_structured_step))
+    controller._manager._provenance_revisions.add(
+        xr.DataArray([1.0], dims="x"), revision_id="raw"
+    )
     script_code_row, structured_row = script_with_structured_step.display_rows()[2:]
     assert controller.can_edit_row(script_code_row) == (True, "")
     assert controller.can_edit_row(structured_row) == (True, "")
@@ -1117,8 +1124,8 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         start_label="Run ImageTool manager action",
         active_name="derived",
         script_inputs=(
-            ScriptInput(name="data_0", label="ImageTool 0: scan"),
-            ScriptInput(name="data_1", label="ImageTool 1: scan"),
+            ScriptInput(name="data_0", revision_id="scan0", follow_source=False),
+            ScriptInput(name="data_1", revision_id="scan1", follow_source=False),
         ),
     )
     script_with_composed_structured_step = compose_full_provenance(
@@ -1131,9 +1138,15 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
     controller = _fake_edit_controller(
         _fake_edit_node(script_with_composed_structured_step)
     )
+    for key in ("scan0", "scan1"):
+        controller._manager._provenance_revisions.add(
+            xr.DataArray([1.0], dims="x"), revision_id=key
+        )
     assert controller.can_edit_row(sort_row) == (True, "")
 
-    active_filter = AverageOperation(dims=("x",))
+    active_filter = DisplayFilter(
+        operation=QSelAggregationOperation(dims=("x",)), input_dims=("x", "y")
+    )
     active_filter_spec = script(
         ScriptCodeOperation(
             label="Create derived data",
@@ -1150,23 +1163,6 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         script_input_unavailable_reason=lambda *_args, **_kwargs: "Unavailable",
     )
     assert controller.can_edit_row(active_row) == (True, "")
-
-    source_row = _ProvenanceDisplayRow(
-        DerivationEntry("source", None),
-        edit_ref=edit_ref,
-        replay_ref=replay_ref,
-        scope="source",
-    )
-
-    unsupported_spec = full_data(RenameOperation(name="renamed"))
-    controller = _fake_edit_controller(
-        _fake_edit_node(
-            full_data(),
-            source_display_spec=unsupported_spec,
-            parent_uid="parent",
-        )
-    )
-    assert not controller.can_edit_row(source_row)[0]
 
     live_row = _ProvenanceDisplayRow(
         DerivationEntry("live", None),
@@ -1189,15 +1185,21 @@ def test_manager_provenance_edit_controller_availability_branches() -> None:
         replay_ref=edit_ref,
         scope="source",
     )
+    source_spec = selection(
+        IselOperation(kwargs={"x": 0}), IselOperation(kwargs={"y": 0})
+    )
+    node = _fake_edit_node(
+        selection(IselOperation()),
+        source_display_spec=source_spec,
+        image_source_uid="parent",
+    )
     controller = _fake_edit_controller(
-        _fake_edit_node(
-            selection(IselOperation()),
-            source_display_spec=selection(
-                IselOperation(kwargs={"x": 0}),
-                IselOperation(kwargs={"y": 0}),
-            ),
-            parent_uid="parent",
-        )
+        node, nodes={"node": node, "parent": _fake_edit_node(None, uid="parent")}
+    )
+    assert not controller.can_revert_row(earlier_source_row)[0]
+    graph = controller._manager._operations.graph
+    graph.declare_inputs(
+        "node", (graph.selection_input(Follow("parent")).with_selection(source_spec),)
     )
     assert controller.can_revert_row(earlier_source_row)[0]
 
@@ -1206,7 +1208,7 @@ def test_manager_provenance_edit_nested_script_input_operation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     parent_spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         start_label="Load parent",
         seed_code="data_0 = xr.DataArray([1.0, 2.0], dims=['x'])",
         active_name="data_0",
@@ -1235,7 +1237,7 @@ def test_manager_provenance_edit_nested_script_input_operation(
     assert controller._display_spec_for_row(node, nested_row) == parent_spec
     assert controller.can_edit_row(nested_row) == (True, "")
 
-    replacement = AverageOperation(dims=("y",))
+    replacement = QSelAggregationOperation(dims=("y",))
     replaced: list[ToolProvenanceSpec] = []
     monkeypatch.setattr(
         controller,
@@ -1269,7 +1271,7 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
 ) -> None:
     file_spec = _manager_provenance_file_spec(pathlib.Path("scan.h5"))
     parent_spec = script(
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         IselOperation(kwargs={"y": 0}),
         start_label="Use file parent",
         active_name="data_0",
@@ -1305,8 +1307,12 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
     nested_delete_row = nested_rows[3]
 
     assert controller._display_spec_for_row(node, nested_revert_row) == parent_spec
-    assert controller._script_input_path_spec(root_spec, (99,)) is None
-    assert controller._script_input_path_spec(root_spec, (0, 99)) is None
+    assert (
+        controller._manager._provenance_revisions.history_at(root_spec, (99,)) is None
+    )
+    assert (
+        controller._manager._provenance_revisions.history_at(root_spec, (0, 99)) is None
+    )
     no_history = root_spec.model_copy(
         update={
             "script_inputs": (
@@ -1314,7 +1320,9 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
             )
         }
     )
-    assert controller._script_input_path_spec(no_history, (0,)) is None
+    assert (
+        controller._manager._provenance_revisions.history_at(no_history, (0,)) is None
+    )
     assert (
         controller._root_candidate_for_row(
             node,
@@ -1332,9 +1340,13 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
             parent_spec,
         )
     with pytest.raises(IndexError, match="Script input provenance path"):
-        controller._replace_script_input_path_spec(root_spec, (99,), parent_spec)
+        controller._manager._provenance_revisions.replace_history(
+            root_spec, (99,), parent_spec
+        )
     with pytest.raises(RuntimeError, match="does not have replayable provenance"):
-        controller._replace_script_input_path_spec(no_history, (0,), parent_spec)
+        controller._manager._provenance_revisions.replace_history(
+            no_history, (0,), parent_spec
+        )
 
     replaced: list[ToolProvenanceSpec] = []
     monkeypatch.setattr(controller, "can_revert_row", lambda _row: (True, ""))
@@ -1356,7 +1368,9 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
     assert len(replaced) == 1
     reverted_parent = replaced[-1].script_inputs[0].parsed_provenance_spec()
     assert reverted_parent is not None
-    assert [operation.op for operation in reverted_parent.operations] == ["average"]
+    assert [operation.op for operation in reverted_parent.operations] == [
+        "qsel_aggregate"
+    ]
     assert replaced[-1].script_inputs[0].node_uid is None
 
     replaced.clear()
@@ -1365,7 +1379,9 @@ def test_manager_provenance_nested_script_input_revert_delete_and_file_load(
     assert len(replaced) == 1
     deleted_parent = replaced[-1].script_inputs[0].parsed_provenance_spec()
     assert deleted_parent is not None
-    assert [operation.op for operation in deleted_parent.operations] == ["average"]
+    assert [operation.op for operation in deleted_parent.operations] == [
+        "qsel_aggregate"
+    ]
 
     file_load_row = nested_rows[1].children[0]
     file_load_calls: list[
@@ -1483,19 +1499,13 @@ def test_manager_provenance_nested_file_load_batch_replaces_one_root_candidate(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.node.uid),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.node.uid for edit in edits),
     )
 
     controller._edit_file_load_row(typing.cast("typing.Any", node), first_file_row)
@@ -1602,16 +1612,10 @@ def test_manager_provenance_file_load_batch_replaces_nested_peer_root(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append((edit_node.uid, candidate))
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", lambda _edit: None)
+    monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
 
     controller._edit_file_load_spec(
         typing.cast("typing.Any", current_node),
@@ -1644,7 +1648,15 @@ def test_manager_provenance_file_edit_preserves_script_steps(
         file_load_source=old_file.file_load_source,
     )
     node = _fake_edit_node(script_spec)
-    controller = _fake_edit_controller(node)
+    other = _fake_edit_node(script_spec, uid="peer")
+    controller = _fake_edit_controller(node, nodes={"node": node, "peer": other})
+    peer = provenance_edit_files._FileLoadBatchPeer(
+        node=typing.cast("typing.Any", other),
+        scope="display",
+        spec=script_spec,
+        original_path=tmp_path / "old.h5",
+        loader_summary="xarray.load_dataarray",
+    )
 
     class _Dialog:
         def __init__(self, *_args: typing.Any, **_kwargs: typing.Any) -> None:
@@ -1657,7 +1669,11 @@ def test_manager_provenance_file_edit_preserves_script_steps(
             return replacement
 
         def selected_batch_peers(self):
-            return ()
+            return (peer,)
+
+        def peer_provenance_spec(self, target):
+            assert target is peer
+            return replacement
 
     validated: list[ToolProvenanceSpec] = []
     monkeypatch.setattr(provenance_edit_controller, "_FileLoadEditDialog", _Dialog)
@@ -1666,27 +1682,24 @@ def test_manager_provenance_file_edit_preserves_script_steps(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0]),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", lambda _edit: None)
+    monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
 
     controller._edit_file_load_spec(
         typing.cast("typing.Any", node),
         "display",
         script_spec,
         where="validating script file load",
+        batch_peers=(peer,),
     )
 
-    assert validated[0].kind == "script"
-    assert validated[0].steps == script_spec.steps
-    assert validated[0].file_load_source == replacement.file_load_source
+    assert len(validated) == 2
+    for candidate in validated:
+        assert candidate.kind == "script"
+        assert candidate.steps == script_spec.steps
+        assert candidate.file_load_source == replacement.file_load_source
 
 
 @pytest.mark.parametrize(
@@ -1744,14 +1757,14 @@ def test_manager_provenance_spreadsheet_failure_is_recoverable_on_demand(
             return ()
 
     validation_attempts = 0
-    applied: list[provenance_edit_controller._ValidatedProvenanceEdit] = []
+    applied: list[types.SimpleNamespace] = []
 
     def validate(
         edit_node: object,
         scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> provenance_edit_controller._ValidatedProvenanceEdit:
+    ) -> types.SimpleNamespace:
         nonlocal validation_attempts
         validation_attempts += 1
         if validation_attempts == 1:
@@ -1762,13 +1775,7 @@ def test_manager_provenance_spreadsheet_failure_is_recoverable_on_demand(
                 "validating spreadsheet replay",
                 source_error,
             ) from source_error
-        return provenance_edit_controller._ValidatedProvenanceEdit(
-            node=typing.cast("typing.Any", edit_node),
-            scope=scope,
-            data=xr.DataArray([1.0], dims=("x",)),
-            spec=candidate,
-            filter_operation=None,
-        )
+        return types.SimpleNamespace(node=edit_node, spec=candidate)
 
     monkeypatch.setattr(provenance_edit_controller, "_FileLoadEditDialog", _Dialog)
     monkeypatch.setattr(controller, "_validated_edit", validate)
@@ -1779,7 +1786,11 @@ def test_manager_provenance_spreadsheet_failure_is_recoverable_on_demand(
             action if selected_source is source else pytest.fail("wrong source")
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", applied.append)
+    monkeypatch.setattr(
+        controller,
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edits),
+    )
 
     controller._edit_file_load_spec(
         typing.cast("typing.Any", node),
@@ -2012,7 +2023,7 @@ def test_manager_provenance_revert_rejects_current_prefixes(
         _fake_edit_node(
             full_data(),
             source_display_spec=source_spec,
-            parent_uid="parent",
+            image_source_uid="parent",
         )
     )
     revertible, reason = controller.can_revert_row(source_latest_row)
@@ -2151,24 +2162,18 @@ def test_manager_provenance_file_load_batch_partial_failure_decision(
         candidate: ToolProvenanceSpec,
         *,
         where: str,
-    ) -> provenance_edit_controller._ValidatedProvenanceEdit:
+    ) -> types.SimpleNamespace:
         del where
         if node.uid == "failed":
             raise RuntimeError("peer failed")
-        return provenance_edit_controller._ValidatedProvenanceEdit(
-            node=typing.cast("typing.Any", node),
-            scope=scope,
-            data=xr.DataArray([1.0], dims=("x",)),
-            spec=candidate,
-            filter_operation=None,
-        )
+        return types.SimpleNamespace(node=node, spec=candidate)
 
     applied: list[str] = []
     monkeypatch.setattr(controller, "_validated_edit", _validated_edit)
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.node.uid),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.node.uid for edit in edits),
     )
     row = _ProvenanceDisplayRow(
         DerivationEntry("load", None),
@@ -2250,8 +2255,8 @@ def test_manager_provenance_file_load_batch_current_failure_aborts_all(
     applied: list[str] = []
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.node.uid),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.node.uid for edit in edits),
     )
     row = _ProvenanceDisplayRow(
         DerivationEntry("load", None),
@@ -2405,8 +2410,9 @@ def test_manager_provenance_edit_controller_failed_dialog_uses_message_dialog(
     assert dialogs[0]["parent"] is controller._manager
     assert "provenance" in dialogs[0]["text"].lower()
     assert "validating edited provenance" in dialogs[0]["informative_text"]
-    assert "replay" in dialogs[0]["informative_text"].lower()
+    assert "missing coord" in dialogs[0]["informative_text"]
     assert "unchanged" in dialogs[0]["informative_text"].lower()
+    assert "Revert to This Step" not in dialogs[0]["informative_text"]
     assert "RuntimeError" in dialogs[0]["detailed_text"]
     assert "missing coord" in dialogs[0]["detailed_text"]
     assert "inferred scan warning" in dialogs[0]["detailed_text"]
@@ -2615,11 +2621,7 @@ def test_manager_provenance_script_file_revert_reports_missing_source(
             "No such file or directory",
             str(missing_path),
         )
-        rebuild_error = manager_widgets._ScriptRebuildError(
-            "Could not reload data.",
-            details=str(missing),
-        )
-        raise rebuild_error from missing
+        raise missing
 
     monkeypatch.setattr(controller, "_confirm_revert", lambda: True)
     monkeypatch.setattr(
@@ -2628,8 +2630,8 @@ def test_manager_provenance_script_file_revert_reports_missing_source(
         _RecordingMessageDialog,
     )
     monkeypatch.setattr(
-        controller._manager._lineage_controller,
-        "_rebuild_script_provenance",
+        controller._manager._operations.graph,
+        "replay_program",
         raise_missing_rebuild,
     )
     monkeypatch.setattr(
@@ -2956,10 +2958,7 @@ def test_manager_provenance_missing_nested_repair_relinks_nonmatching_inputs(
             self,
             peer: provenance_edit_files._FileLoadBatchPeer,
         ) -> ToolProvenanceSpec:
-            return provenance_edit_files._relinked_file_load_spec(
-                peer.spec,
-                new_b_path,
-            )
+            return peer.spec._relink_file(new_b_path)
 
     monkeypatch.setattr(
         erlab.interactive.utils,
@@ -2972,19 +2971,13 @@ def test_manager_provenance_missing_nested_repair_relinks_nonmatching_inputs(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda edit: applied.append(edit.spec),
+        "_publish_history",
+        lambda _changes, edits, *_: applied.extend(edit.spec for edit in edits),
     )
 
     assert controller._handle_missing_source_file(
@@ -3106,7 +3099,7 @@ def test_manager_provenance_missing_nested_repair_partial_selection_fails(
         _scope: typing.Literal["display", "source"],
         candidate: ToolProvenanceSpec,
         **_kwargs: typing.Any,
-    ) -> provenance_edit_controller._ValidatedProvenanceEdit:
+    ) -> types.SimpleNamespace:
         validated.append(candidate)
         second_candidate = candidate.script_inputs[1].parsed_provenance_spec()
         assert second_candidate is not None
@@ -3125,8 +3118,8 @@ def test_manager_provenance_missing_nested_repair_partial_selection_fails(
     monkeypatch.setattr(controller, "_validated_edit", _validated_edit)
     monkeypatch.setattr(
         controller,
-        "_apply_validated_edit",
-        lambda _edit: pytest.fail("invalid partial repair must not apply"),
+        "_publish_history",
+        lambda *_: pytest.fail("invalid partial repair must not apply"),
     )
 
     assert controller._handle_missing_source_file(
@@ -3231,7 +3224,7 @@ def test_manager_provenance_missing_source_repair_relinks_repair_root_candidate(
             label="Use file input",
             code="derived = data_0",
         ),
-        AverageOperation(dims=("x",)),
+        QSelAggregationOperation(dims=("x",)),
         IselOperation(kwargs={"y": 0}),
         start_label="Run manager script",
         active_name="derived",
@@ -3303,16 +3296,10 @@ def test_manager_provenance_missing_source_repair_relinks_repair_root_candidate(
         "_validated_edit",
         lambda edit_node, scope, candidate, **_kwargs: (
             validated.append(candidate)
-            or provenance_edit_controller._ValidatedProvenanceEdit(
-                node=typing.cast("typing.Any", edit_node),
-                scope=scope,
-                data=xr.DataArray([1.0], dims=("x",)),
-                spec=candidate,
-                filter_operation=None,
-            )
+            or types.SimpleNamespace(node=edit_node, spec=candidate)
         ),
     )
-    monkeypatch.setattr(controller, "_apply_validated_edit", lambda _edit: None)
+    monkeypatch.setattr(controller, "_publish_history", lambda *_: None)
 
     assert controller._handle_missing_source_file(
         typing.cast("typing.Any", node),
@@ -3414,21 +3401,21 @@ def test_manager_provenance_file_replay_validation_prechecks_missing_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    controller = _fake_edit_controller(_fake_edit_node(full_data()))
+    node = _fake_edit_node(full_data())
+    controller = _fake_edit_controller(node)
     spec = _manager_provenance_file_spec(tmp_path / "missing.h5")
 
     monkeypatch.setattr(
-        provenance_edit_controller,
-        "replay_file_provenance",
+        "erlab._provenance._execution.replay_file_provenance",
         lambda _spec, **_kwargs: pytest.fail(
             "missing files should fail before loader replay"
         ),
     )
 
     with pytest.raises(FileNotFoundError, match="no longer accessible"):
-        controller._replay_file_candidate(spec)
+        controller._replay_candidate_result(node, "display", spec)
     with pytest.raises(provenance_edit_files._MissingProvenanceSourceFileError) as exc:
-        controller._replay_file_candidate(spec)
+        controller._replay_candidate_result(node, "display", spec)
     assert exc.value.source_path == tmp_path / "missing.h5"
 
 
@@ -3438,17 +3425,18 @@ def test_manager_provenance_file_replay_validation_captures_loader_warnings(
 ) -> None:
     file_path = tmp_path / "scan.h5"
     file_path.touch()
-    controller = _fake_edit_controller(_fake_edit_node(full_data()))
+    node = _fake_edit_node(full_data())
+    controller = _fake_edit_controller(node)
     spec = _manager_provenance_file_spec(file_path)
 
     def _warn_then_fail(
         _spec: ToolProvenanceSpec,
         *,
-        extension_executor: typing.Any = None,
+        routine_source: typing.Any = None,
         extension_loader_executor: typing.Any = None,
         **_kwargs: typing.Any,
     ) -> xr.DataArray:
-        assert extension_executor is not None
+        assert routine_source is not None
         assert extension_loader_executor is not None
         warnings.warn(
             "Loading f_003_S001 with inferred index 3 resulted in an error.",
@@ -3458,15 +3446,14 @@ def test_manager_provenance_file_replay_validation_captures_loader_warnings(
         raise RuntimeError("real replay failure")
 
     monkeypatch.setattr(
-        provenance_edit_controller,
-        "replay_file_provenance",
+        "erlab._provenance._execution.replay_file_provenance",
         _warn_then_fail,
     )
 
     with warnings.catch_warnings(record=True) as escaped_warnings:
         warnings.simplefilter("always")
         with pytest.raises(RuntimeError, match="real replay failure") as exc_info:
-            controller._replay_file_candidate(spec)
+            controller._replay_candidate_result(node, "display", spec)
 
     assert not escaped_warnings
     notes = "\n".join(getattr(exc_info.value, "__notes__", ()))
@@ -3505,11 +3492,94 @@ def test_manager_provenance_edit_controller_private_error_branches() -> None:
             typing.cast("typing.Any", _fake_edit_node(full_data())),
             operation_row,
         )
-    with pytest.raises(RuntimeError, match="No editing dialog"):
-        controller._edit_operation_row(
-            typing.cast(
-                "typing.Any",
-                _fake_edit_node(full_data(RenameOperation(name="renamed"))),
-            ),
-            operation_row,
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_manager_file_reload_restores_the_recorded_source_and_refreshes_its_view(
+    qtbot, manager_context, tmp_path, monkeypatch, request, chunked
+):
+    import numpy as np
+
+    from erlab.interactive.imagetool.manager._io import _MultiFileHandler
+
+    counts = xr.DataArray(
+        np.arange(24.0).reshape(4, 6),
+        dims=("x", "y"),
+        coords={"x": np.arange(4), "y": np.arange(6)},
+        name="counts",
+    )
+    path = tmp_path / "spectrum.nc"
+
+    def save(data):
+        data.to_netcdf(
+            path, engine="h5netcdf", encoding={"counts": {"chunksizes": (2, 3)}}
         )
+
+    save(counts)
+    with manager_context() as manager:
+        option = "io/dask/compute_threshold"
+        previous = erlab.interactive.options[option]
+        request.addfinalizer(lambda: erlab.interactive.options.set(option, previous))
+        erlab.interactive.options[option] = 0
+        loader = xr.open_dataset if chunked else xr.load_dataset
+        kwargs = {"engine": "h5netcdf"}
+        if chunked:
+            kwargs["chunks"] = {}
+        handler = _MultiFileHandler(manager, [path], loader, kwargs)
+        with qtbot.waitSignal(handler.sigFinished, timeout=10000):
+            handler.start()
+        source = manager._node_for_target(0)
+        operations = manager._operations
+        output = operations.submit(
+            RenameOperation(name="spectrum"),
+            {"data": Follow(source.uid, "displayed")},
+            placement="detach",
+            output_name="renamed",
+        )
+        child = manager._node_for_target(output)
+        graph = operations.graph
+        first = graph.current_revision(source.uid)
+        before = child.slicer_area.displayed_data
+        expected = counts
+        if not chunked:
+            path.unlink()
+            warnings = []
+            monkeypatch.setattr(
+                erlab.interactive.utils,
+                "_show_reload_unavailable_dialog",
+                lambda parent, reason: warnings.append(reason),
+            )
+            assert not operations.update(source.uid, reload=True)
+            assert len(warnings) == 1
+            assert str(path) in warnings[0]
+            assert graph.current_revision(source.uid) == first
+            xr.testing.assert_identical(source.slicer_area.displayed_data, counts)
+            expected = counts + 9
+            save(expected)
+        source.slicer_area.reload()
+        current = graph.current_revision(source.uid)
+        assert current != first
+        assert graph.is_stale(output)
+        assert source.provenance_spec.kind == "file"
+        assert source.imagetool.provenance_spec == source.provenance_spec
+        assert source._provenance_spec is None
+        assert operations.revisions._records[current].provenance_spec is None
+        data = source.slicer_area.displayed_data
+        xr.testing.assert_identical(data, expected)
+        captured = manager._provenance_revisions._captured_data(current)
+        if chunked:
+            assert data.chunks == captured.chunks
+        else:
+            assert np.shares_memory(data.values, captured.values)
+        manager._set_metadata_node(child)
+        manager.metadata_provenance_page.update_button.click()
+        after = child.slicer_area.displayed_data
+        assert not graph.is_stale(output)
+        if chunked:
+            assert before.chunks == after.chunks == ((2, 2), (3, 3))
+        xr.testing.assert_identical(after, expected.rename("spectrum"))
+        # Reload with compatible cursors updates the result in its existing window.
+        published = graph.current_revision(output)
+        assert child.reload_source_data()
+        assert graph.current_revision(output) != published
+        xr.testing.assert_identical(child.slicer_area.displayed_data, after)

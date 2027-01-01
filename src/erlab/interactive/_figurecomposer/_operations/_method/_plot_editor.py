@@ -103,10 +103,6 @@ def _plot_axis_object_part(axis: _PLOT_DATA_AXES) -> str:
     }[axis]
 
 
-def _plot_data_mode_text(mode: str) -> str:
-    return _PLOT_DATA_MODE_LABELS.get(mode, _PLOT_DATA_MODE_LABELS["entered"])
-
-
 def _plot_data_mode_combo(
     editor: FigureOperationEditor,
     current: str | None,

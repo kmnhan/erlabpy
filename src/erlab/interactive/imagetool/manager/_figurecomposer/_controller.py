@@ -23,6 +23,7 @@ if typing.TYPE_CHECKING:
 
     import xarray as xr
 
+    from erlab._provenance._model import ScriptInput, ScriptInputDataRole
     from erlab.interactive._figurecomposer import (
         FigureAxesSelectionState,
         FigureComposerTool,
@@ -30,7 +31,6 @@ if typing.TYPE_CHECKING:
         FigureSourceState,
         FigureSubplotsState,
     )
-    from erlab.interactive._figurecomposer._model._document import FigureSourceAddResult
     from erlab.interactive._figurecomposer._providers import FigureSourceProvider
     from erlab.interactive._fit1d import Fit1DTool
     from erlab.interactive.imagetool.manager._figurecomposer._collection import (
@@ -60,7 +60,6 @@ class _FigureComposerWorkflowController(QtCore.QObject):
     ) -> None:
         from erlab.interactive._figurecomposer import FigureComposerTool
 
-        tool._refresh_reload_data_action()
         if isinstance(tool, FigureComposerTool):
             tool.set_options_getter(lambda: self._host.effective_interactive_options)
             tool.set_settings_opener(self._host.open_settings)
@@ -185,11 +184,12 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         from erlab.interactive.kspace import KspaceTool
 
         node = self._host._node_for_target(target)
-        if node.output_id == KspaceTool.Output.CONVERTED.value:
-            parent = self._host._parent_node(node)
-            if isinstance(parent.tool_window, KspaceTool):
+        binding = node.output_binding
+        if binding is not None and binding[1] == KspaceTool.Output.CONVERTED.value:
+            editor = self._host._tool_graph.nodes.get(binding[0])
+            if editor is not None and isinstance(editor.tool_window, KspaceTool):
                 return _seeding.bz_overlay_operation_from_ktool(
-                    parent.tool_window,
+                    editor.tool_window,
                     data,
                     axes=axes,
                 )
@@ -218,25 +218,42 @@ class _FigureComposerWorkflowController(QtCore.QObject):
             self._parent_widget, PLOT_SLICES_SELECTION_ERROR_TITLE, str(error)
         )
 
+    def _figure_input(
+        self, node: _ManagedWindowNode, *, data_role: ScriptInputDataRole = "displayed"
+    ) -> ScriptInput:
+        """Keep the accepted history with the figure's independent copy of the data."""
+        item = self._host._lineage_controller._script_input_for_node(
+            node, data_role=data_role
+        )
+        store = self._host._provenance_revisions
+        key = item.revision_id
+        if key is None:
+            return item
+        if (history := store.portable_recording(key)) is not None:
+            source = history.model_dump(mode="json")
+        elif (spec := store.copy_provenance(key)) is not None:
+            source = store.portable_spec(spec).model_dump(mode="json")
+        else:
+            return item
+        return item.model_copy(update={"provenance_spec": source})
+
     def _figure_source_from_node(
         self,
         node: _ImageToolWrapper | _ManagedWindowNode,
-        data: xr.DataArray,
         reserved: set[str],
-    ) -> FigureSourceState:
+    ) -> tuple[FigureSourceState, xr.DataArray]:
         from erlab.interactive._figurecomposer import FigureSourceState
         from erlab.interactive._figurecomposer._model._sources import (
             _source_alias_candidate,
             _source_unique_name,
         )
 
-        source = FigureSourceState.from_script_input(
-            self._host._lineage_controller._script_input_for_node(node)
-        )
+        source = FigureSourceState.from_script_input(self._figure_input(node))
+        data = node.data_for_role("displayed")
         alias = _source_unique_name(
             _source_alias_candidate(data) or source.name, reserved
         )
-        return source.model_copy(update={"name": alias})
+        return source.model_copy(update={"name": alias}), data
 
     def _figure_sources_from_targets(
         self,
@@ -254,8 +271,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         reserved = set(reserved_sources)
         for target in resolved_targets:
             node = self._source_node_for_target(target)
-            data = node.data_for_role("displayed")
-            source = self._figure_source_from_node(node, data, reserved)
+            source, data = self._figure_source_from_node(node, reserved)
             source_data[source.name] = data
             sources.append(source)
         return resolved_targets, tuple(sources), source_data
@@ -287,11 +303,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         self, node: _ImageToolWrapper | _ManagedWindowNode
     ) -> tuple[FigureSourceProvider, ...]:
         if node.is_imagetool:
-            return (
-                ImageToolSourceProvider(
-                    node, self._host._lineage_controller._script_input_for_node
-                ),
-            )
+            return (ImageToolSourceProvider(node, self._figure_input),)
         tool = node.tool_window
         if tool is None or not erlab.interactive.utils.qt_is_valid(tool):
             return ()
@@ -444,33 +456,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
             return selected_uids[0]
         return None
 
-    def _add_sources_to_figure(
-        self,
-        figure_uid: str,
-        sources: tuple[FigureSourceState, ...],
-        source_data: Mapping[str, xr.DataArray],
-        *,
-        show: bool = True,
-    ) -> FigureSourceAddResult | None:
-        """Add or update figure sources without appending recipe operations."""
-        from erlab.interactive._figurecomposer import FigureComposerTool
-
-        if not self._host._is_figure_uid(figure_uid):
-            return None
-        node = self._host._child_node(figure_uid)
-        tool = node.tool_window
-        if not isinstance(tool, FigureComposerTool):
-            return None
-        result = tool.add_sources(sources, source_data)
-        if not result:
-            return result
-        self._host._mark_workspace_dirty(uid=figure_uid, state=True)
-        self._collection.select_uid(figure_uid)
-        if show:
-            node.show()
-        return result
-
-    def _add_imagetool_sources_to_figure(
+    def _add_figure_sources_from_targets(
         self,
         figure_uid: str,
         targets: Iterable[int | str | FigureSourceTarget],
@@ -515,36 +501,6 @@ class _FigureComposerWorkflowController(QtCore.QObject):
                 detail for _name, detail in result.skipped
             )
         tool._set_source_panel_status(status)
-        return True
-
-    def _replace_figure_source(
-        self,
-        figure_uid: str,
-        alias: str,
-        sources: tuple[FigureSourceState, ...],
-        source_data: Mapping[str, xr.DataArray],
-        *,
-        show: bool = True,
-    ) -> bool:
-        """Replace one stored figure source with one selected ImageTool source."""
-        from erlab.interactive._figurecomposer import FigureComposerTool
-
-        if len(sources) != 1 or not self._host._is_figure_uid(figure_uid):
-            return False
-        replacement = sources[0]
-        data = source_data.get(replacement.name)
-        if data is None:
-            return False
-        node = self._host._child_node(figure_uid)
-        tool = node.tool_window
-        if not isinstance(tool, FigureComposerTool):
-            return False
-        if not tool.replace_source(alias, replacement, data):
-            return False
-        self._host._mark_workspace_dirty(uid=figure_uid, state=True)
-        self._collection.select_uid(figure_uid)
-        if show:
-            node.show()
         return True
 
     def _replace_figure_source_payload(
@@ -627,7 +583,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         )
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return False
-        return self._add_imagetool_sources_to_figure(
+        return self._add_figure_sources_from_targets(
             figure_uid, dialog.selected_targets(), show=False
         )
 
@@ -644,7 +600,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         targets = self._figure_source_uids_from_mime(mime)
         if not targets:
             return False
-        return self._add_imagetool_sources_to_figure(figure_uid, targets, show=False)
+        return self._add_figure_sources_from_targets(figure_uid, targets, show=False)
 
     @staticmethod
     def _figure_source_state(
@@ -1086,16 +1042,6 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         self._collection.select_uid(uid)
         return uid
 
-    def _add_fit_targets_to_figure(
-        self,
-        figure_uid: str,
-        targets: Iterable[int | str | FigureSourceTarget],
-        *,
-        show: bool = False,
-    ) -> bool:
-        """Compatibility entry point for existing fit actions."""
-        return self._add_imagetool_sources_to_figure(figure_uid, targets, show=show)
-
     def _append_provider_targets_to_figure(
         self,
         figure_uid: str,
@@ -1329,7 +1275,7 @@ class _FigureComposerWorkflowController(QtCore.QObject):
         if action == _dialogs._FIGURE_DIALOG_NEW:
             self.create_figure_from_targets(targets)
         elif action == _dialogs._FIGURE_DIALOG_ADD_SOURCE:
-            self._add_imagetool_sources_to_figure(
+            self._add_figure_sources_from_targets(
                 dialog.figure_uid(), targets, show=True
             )
         elif action == _dialogs._FIGURE_DIALOG_REPLACE_SOURCE and len(sources) == 1:

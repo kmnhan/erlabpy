@@ -62,6 +62,7 @@ class ColorMapComboBox(QtWidgets.QComboBox):
         self.setIconSize(QtCore.QSize(64, 16))
 
         self._populated: bool = False
+        self._popup_open = False
         self.thumbnails_loaded: bool = False
         self.loaded_all: bool = False
         self.currentIndexChanged.connect(self.load_thumbnail)
@@ -178,6 +179,7 @@ class ColorMapComboBox(QtWidgets.QComboBox):
             for i in range(self.count()):
                 self.load_thumbnail(i)
             self.thumbnails_loaded = True
+        self._popup_open = True
         super().showPopup()
 
     def setPopupMinimumWidthForItems(self) -> None:
@@ -220,10 +222,14 @@ class ColorMapComboBox(QtWidgets.QComboBox):
         )
 
     def hidePopup(self) -> None:
-        self.activated.emit(self.currentIndex())
-        self.textActivated.emit(self.currentText())
-        self.currentIndexChanged.emit(self.currentIndex())
-        self.currentTextChanged.emit(self.currentText())
+        # Qt also calls this when the parent window hides. Only restore a
+        # preview after a real popup, or a hide records a spurious color edit.
+        if self._popup_open:
+            self._popup_open = False
+            self.activated.emit(self.currentIndex())
+            self.textActivated.emit(self.currentText())
+            self.currentIndexChanged.emit(self.currentIndex())
+            self.currentTextChanged.emit(self.currentText())
         super().hidePopup()
 
     def setDefaultCmap(self, cmap: str) -> None:

@@ -7,7 +7,7 @@ import typing
 if typing.TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from erlab.interactive._code_trust._core import CodeTrustEntry
+    from erlab._code_trust import CodeTrustEntry
 
 
 from erlab.interactive._code_trust import create_entry
