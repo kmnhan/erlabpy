@@ -8652,6 +8652,7 @@ class ProvenanceGraph:
             # An explicit update or a stale input can change a fileless branch.
             # Carry this through intermediate steps without inventing a file.
             upstream = first is not None or not changing.isdisjoint(parents)
+            shared = set(outputs) if len(outputs) > 1 else None
             for key in outputs:
                 if first is not None:
                     paths[key] = first
@@ -8663,6 +8664,10 @@ class ProvenanceGraph:
                         revision = self._bound_revision(key)
                         if (payload := self._checkpoint_payload(revision)) is not None:
                             retained[key] = revision, payload
+                            # A shared producer can also supply the same revision
+                            # as an earlier step. Keep both reads on one value.
+                            if shared and (earlier := EarlierStep(revision)) in shared:
+                                retained[earlier] = retained[key]
                             continue
                         scope.windows[uid] = None
                 if first is None and (upstream or isinstance(key, Follow)):

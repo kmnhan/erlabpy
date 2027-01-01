@@ -1614,7 +1614,9 @@ def test_status_and_provenance_queries_preserve_lazy_data(graph) -> None:
     assert graph.next_inputs("B") == (("data", a1),)
     assert graph.is_stale("B")
     assert graph.data(b0).chunks is not None
-    assert graph.plan_update("B", command="reload").entries == ("A", "B")
+    plan = graph.plan_update("B", command="reload")
+    assert plan.entries == ("B",)
+    assert plan.current_inputs == (("A", a1),)
     assert graph.recorded_lineage(b0)[0].revision_id == a0
     assert calls == []
     np.testing.assert_array_equal(graph.data(b0).values, [2, 4])
@@ -5388,8 +5390,12 @@ def test_array_indexer_sharing_depends_on_the_captured_snapshot(
     c = graph.reload("C")
     (_, followed), (_, earlier) = graph.revision(c).producer.operands
     separate = submission in {"independent", "edited"}
-    assert calls == (2 if separate else 1)
-    assert (followed != earlier) == separate
+    if separate:
+        assert calls == 2
+        assert followed != earlier
+    else:
+        assert calls == 0
+        assert followed == earlier == b
     expected = [3, 6] if submission == "edited" else [2, 6]
     xr.testing.assert_identical(graph.data(c), xr.DataArray(expected, dims="x"))
 

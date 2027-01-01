@@ -970,7 +970,7 @@ class SelectedSteps(_Record):
                     name,
                     None,
                     False,
-                    image_cast=True if record and record.image_cast else None,
+                    image_cast=record.image_cast if record is not None else None,
                 )
                 uses[use] = name
             name = uses[use]

@@ -5907,16 +5907,19 @@ def test_copy_retains_python_names_across_averaging(
         xr.testing.assert_identical(result, 2 * (target + 1).mean("z"))
 
 
-@pytest.mark.parametrize("action", ["selected", "full"])
+@pytest.mark.parametrize(
+    ("action", "source_dtype"),
+    [("selected", "int16"), ("selected", "float32"), ("full", "int16")],
+)
 def test_copy_converts_integer_input_before_arithmetic(
-    manager_context, monkeypatch, action
+    manager_context, monkeypatch, action, source_dtype
 ):
     scan = xr.DataArray(
         np.full((3, 4), 20_000, dtype=np.int16), dims=("x", "y"), name="scan"
     )
     expected = scan.astype(float) * 2
     with manager_context() as manager:
-        manager.add_imagetool(_history_window(scan), show=False)
+        manager.add_imagetool(_history_window(scan.astype(source_dtype)), show=False)
         tools = ToolsNamespace(manager)
         tools.itool(tools[0] * 2, manager=True, execute=False)
         xr.testing.assert_identical(tools[1].data, expected)
