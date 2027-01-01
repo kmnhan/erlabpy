@@ -9953,7 +9953,7 @@ def test_manager_reload_selected_skips_child_refresh_when_parent_reload_fails(
         )
 
 
-def test_manager_full_data_childtool_updates_follow_transposed_view(
+def test_manager_full_data_childtool_follows_source_after_view_swap(
     qtbot,
     test_data,
     manager_context: Callable[
@@ -9980,7 +9980,9 @@ def test_manager_full_data_childtool_updates_follow_transposed_view(
         child_uid, child = next(
             iter(manager._tool_graph.root_wrappers[0]._childtools.items())
         )
-        xarray.testing.assert_identical(child.tool_data, parent_tool.slicer_area.data)
+        xarray.testing.assert_identical(
+            child.tool_data, parent_tool.slicer_area.displayed_data
+        )
 
         replaced = test_data.copy(deep=True)
         replaced.data = np.asarray(replaced.data) * 2
@@ -9990,7 +9992,9 @@ def test_manager_full_data_childtool_updates_follow_transposed_view(
 
         qtbot.wait_until(lambda: child.source_state == "stale", timeout=5000)
         assert manager._operations.update(child_uid, automatic=True)
-        xarray.testing.assert_identical(child.tool_data, parent_tool.slicer_area.data)
+        xarray.testing.assert_identical(
+            child.tool_data, parent_tool.slicer_area.displayed_data
+        )
 
         child.set_script_inputs(
             child.script_inputs,
@@ -10005,11 +10009,13 @@ def test_manager_full_data_childtool_updates_follow_transposed_view(
             itool(replaced2, manager=True, replace=0)
 
         qtbot.wait_until(
-            lambda: child.tool_data.identical(parent_tool.slicer_area.data),
+            lambda: child.tool_data.identical(replaced2),
             timeout=5000,
         )
         assert child.source_state == "fresh"
-        xarray.testing.assert_identical(child.tool_data, parent_tool.slicer_area.data)
+        xarray.testing.assert_identical(
+            child.tool_data, parent_tool.slicer_area.displayed_data
+        )
 
 
 def test_manager_legacy_selection_child_keeps_source_spec_after_coordinate_shift(
@@ -11285,10 +11291,11 @@ def test_manager_shift_advances_file_only_on_reload(
             replacement.replace(path)
 
         def check_values(scan: xr.DataArray, shift: xr.DataArray) -> None:
-            if transpose:
-                scan = scan.transpose()
             expected = erlab.analysis.transform.shift(scan, shift, along="eV")
             xr.testing.assert_identical(source.current_source_data(), expected)
+            xr.testing.assert_identical(
+                source.slicer_area.data, expected.T if transpose else expected
+            )
 
         original_revision = file_revision()
         if transpose:
@@ -13175,7 +13182,6 @@ def test_interpolation_from_changed_file_exports_displayed_input(
             expected = expected.rename("calibrated")
         if change == "transpose":
             node.slicer_area.transpose_main_image()
-            expected = expected.transpose()
         if "filter" in change:
             node.slicer_area.apply_filter_operation(
                 NormalizeOperation(dims=("x",), mode="min")

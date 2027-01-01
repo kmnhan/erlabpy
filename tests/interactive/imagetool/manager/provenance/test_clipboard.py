@@ -1820,9 +1820,9 @@ def test_copy_reopened_coordinate_steps_without_the_final_reduction(
 
 
 def _check_transposed_filter_copy(sender, target, operation, full_copy):
-    # The user's transpose is separate. The filter retains its input order.
+    # Only the filter retains its input order.
     display = (DisplayFilter(operation=operation, input_dims=target.dims),)
-    assert full_copy.operations[2:-1] == display
+    assert full_copy.operations[1:-1] == display
     rows = _application_rows(sender)
     assert len(rows) == 3  # Thin, Gaussian Filter, Coarsen
     select_metadata_rows(sender, [rows[1]])
@@ -1871,8 +1871,6 @@ def test_copy_reopened_transform_after_display_filter(
         thinned = data.thin(x=2)
         if role == "displayed":
             thinned = operation.apply(thinned)
-        if transpose:
-            thinned = thinned.T
         return thinned.coarsen(y=2).mean()
 
     expected_target = expected(target)
@@ -6001,7 +5999,7 @@ def test_copy_authored_code_with_a_transposed_display_filter(
         manager._set_metadata_node(node)
         manager.metadata_derivation_list.selectAll()
         copied, payload = _replay_selected_copy(manager, target)
-        expected = (target**2 - (target**2).min("x")).T
+        expected = target**2 - (target**2).min("x")
         step = manager_details_panel._provenance_step_clipboard_payload(
             QtWidgets.QApplication.clipboard().mimeData()
         )

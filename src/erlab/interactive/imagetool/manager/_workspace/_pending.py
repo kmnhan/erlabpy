@@ -370,7 +370,6 @@ class _PendingWorkspacePayloads:
         data = _serialization.restore_legacy_nonuniform_data(
             data, str(attrs.get("erlab_version", "0.0.0"))
         )
-        data = cls._pending_workspace_data_with_saved_dim_order(data, attrs)
         saved = (
             cls._saved_display_filter(attrs.get("itool_state"))
             if data_role == "displayed"
@@ -435,7 +434,6 @@ class _PendingWorkspacePayloads:
                 data = _serialization.restore_legacy_nonuniform_data(
                     data, str(attrs.get("erlab_version", "0.0.0"))
                 )
-                data = self._pending_workspace_data_with_saved_dim_order(data, attrs)
                 data = erlab.utils.array.sort_coord_order(data)
                 try:
                     metadata_data = self._pending_workspace_data_with_loaded_coords(

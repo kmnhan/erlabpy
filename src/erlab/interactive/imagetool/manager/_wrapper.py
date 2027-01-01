@@ -688,7 +688,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 self._handle_imagetool_state_changed
             )
             value.slicer_area.sigDisplayedLayoutChanged.connect(
-                self._handle_imagetool_displayed_layout_changed
+                self._handle_imagetool_state_changed
             )
             value.slicer_area.sigDataEdited.connect(self._handle_imagetool_data_edited)
             value.slicer_area.sigSourceDataChanged.connect(
@@ -940,7 +940,7 @@ class _ManagedWindowNode(QtCore.QObject):
             )
         with contextlib.suppress(Exception):
             old.slicer_area.sigDisplayedLayoutChanged.disconnect(
-                self._handle_imagetool_displayed_layout_changed
+                self._handle_imagetool_state_changed
             )
         with contextlib.suppress(Exception):
             old.slicer_area.sigDataEdited.disconnect(self._handle_imagetool_data_edited)
@@ -1305,9 +1305,7 @@ class _ManagedWindowNode(QtCore.QObject):
             from erlab._provenance._operations import RenameOperation
 
             operation = RenameOperation(name=_normalize_dataarray_name(name))
-            self.manager._operations.apply_layout(
-                [(self, operation, contextlib.nullcontext())]
-            )
+            self.manager._operations.rename(self, operation)
             return
         if self.imagetool is not None:
             self._rename_imagetool_data(name)
@@ -2891,7 +2889,6 @@ class _ManagedWindowNode(QtCore.QObject):
                 data,
                 source_replaced=True,
                 _accepted_image=True,
-                _keep_layout=False,
                 **(file_options or {}),
             )
         self._stage_snapshot_token()
@@ -2981,21 +2978,10 @@ class _ManagedWindowNode(QtCore.QObject):
         self.manager._mark_node_state_dirty(self.uid)
 
     def current_source_data(self) -> xr.DataArray:
-        if (
-            self.pending_workspace_payload is not None
-            and not self.materialize_pending_workspace_payload()
-        ):
-            raise ValueError(
-                "Could not read this node's saved data from the workspace file."
-            )
-        if self.imagetool is not None:
-            return self.slicer_area._tool_source_parent_data()
-        if self.tool_window is not None:
-            return self.tool_window.tool_data.copy(deep=False)
-        raise ValueError("Managed node is not available")
+        return self._finalize_script_input_data(self.current_public_data())
 
     def current_public_data(self) -> xr.DataArray:
-        """Return current public data in canonical source dimension order."""
+        """Return accepted values in the source dimension order."""
         if (
             self.pending_workspace_payload is not None
             and not self.materialize_pending_workspace_payload()
@@ -3004,11 +2990,7 @@ class _ManagedWindowNode(QtCore.QObject):
                 "Could not read this node's saved data from the workspace file."
             )
         if self.imagetool is not None:
-            data = self.slicer_area.displayed_data
-            source_dims = tuple(self.slicer_area._data.dims)
-            if data.dims != source_dims:
-                data = data.transpose(*source_dims, transpose_coords=True)
-            return data.copy(deep=False)
+            return self.slicer_area.displayed_data
         if self.tool_window is not None:
             return self.tool_window.tool_data.copy(deep=False)
         raise ValueError("Managed node is not available")
@@ -3155,11 +3137,6 @@ class _ManagedWindowNode(QtCore.QObject):
             return
         self._invalidate_preview_image_cache()
         self.manager._mark_node_state_dirty(self.uid)
-
-    @QtCore.Slot()
-    def _handle_imagetool_displayed_layout_changed(self) -> None:
-        # The public source and its display both use the new dimension order.
-        self._advance_snapshot_token(defer_refresh=True)
 
     @QtCore.Slot()
     def _handle_imagetool_provenance_changed(self) -> None:
@@ -3456,9 +3433,6 @@ class _ImageToolWrapper(_ManagedWindowNode):
             title += f": {base_label}"
         title += self.file_suffix_text
         return title
-
-    def current_source_data(self) -> xr.DataArray:
-        return self._finalize_script_input_data(super().current_source_data())
 
     def _finalize_script_input_data(self, data: xr.DataArray) -> xr.DataArray:
         data = super()._finalize_script_input_data(data)

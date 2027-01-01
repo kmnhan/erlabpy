@@ -2087,7 +2087,7 @@ def test_manager_figure_workspace_reference_helper_edges(
             loader._close_workspace_reference_datasets(reference_datasets)
 
 
-def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
+def test_manager_workspace_keeps_figure_reference_after_axis_swap(
     qtbot,
     monkeypatch,
     tmp_path: Path,
@@ -2149,8 +2149,9 @@ def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
 
         root.slicer_area.transpose_main_image()
 
-        assert root_node.data_for_role("displayed").dims == ("eV", "kx")
-        assert root_node.snapshot_token != source_state.node_snapshot_token
+        xr.testing.assert_identical(root.slicer_area.data, data.T)
+        xr.testing.assert_identical(root_node.data_for_role("displayed"), data)
+        assert root_node.snapshot_token == source_state.node_snapshot_token
         assert figure_tool.source_data()[primary_source].dims == data.dims
 
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
@@ -2163,11 +2164,7 @@ def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
         rewritten_references = FigureComposerTool._saved_tool_data_references(
             rewritten_figure
         )
-        assert _persistence_constants.SAVED_TOOL_DATA_NAME not in rewritten_references
-        assert (
-            rewritten_figure[_persistence_constants.SAVED_TOOL_DATA_NAME].size
-            == data.size
-        )
+        assert rewritten_references == saved_references
         assert manager._workspace_controller.loading._load_workspace_file(
             workspace_path,
             replace=True,
@@ -2176,6 +2173,7 @@ def test_manager_workspace_embeds_figure_snapshot_after_source_transpose(
             select=False,
         )
 
+        xr.testing.assert_identical(manager.get_imagetool(0).slicer_area.data, data.T)
         restored = _materialized_figure_tool(manager, figure_uid)
         restored_source = restored.source_data()[restored.tool_status.primary_source]
         xr.testing.assert_identical(restored_source, data)
@@ -2224,7 +2222,7 @@ def test_manager_failed_save_keeps_last_saved_figure_references(
         assert _persistence_constants.SAVED_TOOL_DATA_NAME in saved_references
         manager._workspace_controller._mark_workspace_clean()
 
-        root.slicer_area.transpose_main_image()
+        root.slicer_area.replace_source_data(data.T)
 
         def _raise_write_error(*_args, **_kwargs) -> None:
             raise RuntimeError("write failed")
@@ -2276,7 +2274,7 @@ def test_manager_save_as_preserves_figure_source_snapshot(
         adopt_workspace_path(manager, source_path)
         manager._workspace_controller._mark_workspace_clean()
 
-        root.slicer_area.transpose_main_image()
+        root.slicer_area.replace_source_data(data.T)
         target_path = tmp_path / "full-save-target.itws"
         manager._workspace_controller.saving._save_workspace_document(target_path)
 
@@ -2400,6 +2398,11 @@ def test_manager_generation_save_preserves_pending_figure_snapshot(
 
         assert manager.dependency_status_for_uid(figure_uid) == "current"
         source_node.slicer_area.transpose_main_image()
+        xr.testing.assert_identical(source_node.data_for_role("displayed"), data)
+        assert manager.dependency_status_for_uid(figure_uid) == "current"
+        assert figure_node.tool_window is None
+
+        source_node.slicer_area.replace_source_data(data.T)
         assert source_node.data_for_role("displayed").dims == ("eV", "kx")
         assert manager.dependency_status_for_uid(figure_uid) == "changed"
         assert figure_node.tool_window is None
@@ -2429,7 +2432,7 @@ def test_manager_generation_save_preserves_pending_figure_snapshot(
 
 
 @pytest.mark.parametrize("legacy_scales", [False, True])
-def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
+def test_manager_pending_figure_source_reference_keeps_source_order(
     qtbot,
     tmp_path: Path,
     manager_context: Callable[
@@ -2459,6 +2462,9 @@ def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
         assert figure_uid is not None
 
         workspace_path = tmp_path / "pending-figure-source-order.itws"
+        root.slicer_area.swap_axes(0, 1)
+        root.slicer_area.swap_axes(1, 2)
+        assert root.slicer_area.data.dims == ("hv", "y", "x")
         manager._workspace_controller.saving._save_workspace_document(workspace_path)
         payload_path = _current_workspace_payload_path(workspace_path)
         saved_ds = workspace_arrays._read_workspace_dataset_group_h5py(
@@ -2467,25 +2473,11 @@ def test_manager_pending_figure_source_reference_uses_saved_imagetool_dim_order(
             preferred_data_name=_persistence_constants.ITOOL_DATA_NAME,
         )
         assert saved_ds is not None
-        stored = xr.Dataset(
-            {
-                _persistence_constants.ITOOL_DATA_NAME: saved_ds[
-                    _persistence_constants.ITOOL_DATA_NAME
-                ].transpose("hv", "y", "x")
-            },
-            attrs=dict(saved_ds.attrs),
-        )
-        with h5py.File(workspace_path, "r+") as h5_file:
-            del h5_file[payload_path]
-        assert workspace_arrays._write_workspace_dataset_group_h5py(
-            workspace_path, payload_path, stored
-        )
+        assert saved_ds[_persistence_constants.ITOOL_DATA_NAME].dims == data.dims
         if legacy_scales:
             with h5py.File(workspace_path, "r+") as h5_file:
                 group = h5_file[payload_path]
-                for dim_id, dim in enumerate(
-                    stored[_persistence_constants.ITOOL_DATA_NAME].dims
-                ):
+                for dim_id, dim in enumerate(data.dims):
                     group[dim].attrs["_Netcdf4Dimid"] = np.int32(dim_id)
                     group[dim].attrs["_Netcdf4Coordinates"] = np.array(
                         [dim_id], dtype=np.int32

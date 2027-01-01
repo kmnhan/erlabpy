@@ -105,7 +105,6 @@ if typing.TYPE_CHECKING:
         ExtensionRoutineOperation,
         ImageToolSelectionSourceBinding,
         RenameOperation,
-        TransposeOperation,
     )
     from erlab._provenance._operations._rows import CompletedFits
     from erlab._provenance._records import RoutineSource
@@ -267,31 +266,20 @@ class CheckpointProgram(typing.NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class SourceLayout:
-    """The name and axis order before a change in the viewer."""
+    """The original name and any revisions retained for undoing a rename."""
 
     name: Hashable | None
-    dims: tuple[Hashable, ...]
     displayed: str | None = None
-    # A reader can still hold the view from before a replayed layout was folded.
+    # A reader can still hold the view from before a replayed rename was folded.
     source: str | None = None
 
-    def changes(
-        self,
-        name: Hashable | None,
-        dims: tuple[Hashable, ...],
-        previous: Collection[type[ToolProvenanceOperation]] = (),
-    ) -> tuple[ToolProvenanceOperation, ...]:
-        """Describe the complete layout relative to this input."""
-        from erlab._provenance._operations import RenameOperation, TransposeOperation
+    def changes(self, name: Hashable | None) -> tuple[RenameOperation, ...]:
+        """Record a name change before the graph captures the source."""
+        from erlab._provenance._operations import RenameOperation
 
-        steps: list[ToolProvenanceOperation] = []
-        if name != self.name or RenameOperation in previous:
-            steps.append(
-                RenameOperation(name=typing.cast("str | None", name), as_layout=True)
-            )
-        if dims != self.dims or TransposeOperation in previous:
-            steps.append(TransposeOperation(dims=dims, as_layout=True))
-        return tuple(steps)
+        if name == self.name:
+            return ()
+        return (RenameOperation(name=typing.cast("str | None", name), as_layout=True),)
 
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
@@ -3555,18 +3543,11 @@ class ProvenanceGraph:
     def _frame_steps(
         steps: tuple[ToolProvenanceOperation, ...], data: xr.DataArray
     ) -> tuple[ToolProvenanceOperation, ...]:
-        """Keep compatible display choices when a scan gains or loses axes."""
-        from erlab._provenance._operations import ChunkOperation, TransposeOperation
+        """Keep compatible chunk sizes when a scan gains or loses axes."""
+        from erlab._provenance._operations import ChunkOperation
 
         accepted = []
         for step in steps:
-            if (
-                isinstance(step, TransposeOperation)
-                and step.as_layout
-                and step.dims
-                and set(step.dims) != set(data.dims)
-            ):
-                continue
             if (
                 isinstance(step, ChunkOperation)
                 and step.chunks != "auto"
@@ -3795,7 +3776,7 @@ class ProvenanceGraph:
                 load = self.file_origin(file.backing.path, file.call)
             elif file_data is not None and spec is not None and spec.kind == "file":
                 load = self.legacy_file_origin(spec)
-            # The viewer already knows its axis order and name. Inspecting
+            # The viewer already knows its original name. Inspecting
             # the checkpoint here would read a whole scan when closing it.
             if load is not None or (spec is None and layout_changed):
                 self.adopt_view(
@@ -4400,9 +4381,9 @@ class ProvenanceGraph:
         display: ToolProvenanceOperation | None,
         rollback: ExitStack | None = None,
     ) -> None:
-        """Admit a source and its layout together on first use."""
+        """Admit a source and its preparation and rename steps on first use."""
         source_key, source_data = source
-        steps = preparation + original.changes(source_data.name, source_data.dims)
+        steps = preparation + original.changes(source_data.name)
         if not steps:
             self.adopt_checkpoint(
                 entry_id,
@@ -4427,7 +4408,7 @@ class ProvenanceGraph:
             # dtype. Acquisition settings change only coordinates and attrs.
             # Reuse the signal so an edit cannot resurrect the integer buffer
             # or read a lazy file twice.
-            raw = source_data.rename(original.name).transpose(*original.dims)
+            raw = source_data.rename(original.name)
             if file_data is not None:
                 raw = file_data.copy(deep=False, data=raw.data)
                 if file_load is not None and file_load.call.radian_coords:
@@ -5135,6 +5116,7 @@ class ProvenanceGraph:
         calculation: CapturedCalculation,
         *,
         replace_existing: bool = False,
+        display: DisplayFilter | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> str:
         """Publish an evaluated expression without executing any of its steps again."""
@@ -5187,6 +5169,7 @@ class ProvenanceGraph:
                 result.revisions[revision_id].prepare_image(calculation.data),
             )
             result.entries[entry_id] = _EntryResult(raw, raw, captured)
+            self._restore_history_display(result, entry_id, display)
 
             def check_current() -> None:
                 _check_cancelled(is_cancelled)
@@ -5632,16 +5615,12 @@ class ProvenanceGraph:
             for key in self.reorderable_steps(uid)
         )
 
-    def _layout_base(
-        self,
-        entry: ImageToolEntry,
-    ) -> tuple[
-        _StoredRevision, Recipe | FileLoad | None, set[type[ToolProvenanceOperation]]
-    ]:
-        """Unwrap the same local layout on the accepted and next calculations."""
+    def _rename_base(
+        self, entry: ImageToolEntry
+    ) -> tuple[_StoredRevision, Recipe | FileLoad | None]:
+        """Unwrap matching renames on the accepted and next calculations."""
         stored = self._revisions[entry.source_revision_id]
         recipe = entry.recipe
-        steps = set()
         while (
             isinstance(applied := stored.record.producer, Application)
             and applied.operation.frame_action() == "layout"
@@ -5650,7 +5629,7 @@ class ProvenanceGraph:
             parent = applied.operands[0][1]
             if entry.entry_id not in self._declared:
                 # A manual frame and the calculation it temporarily replaces
-                # can have the same layout on different input arrays.
+                # can have the same name on different input arrays.
                 if (
                     not isinstance(recipe, Recipe)
                     or recipe._captured.operation != applied.operation
@@ -5665,131 +5644,112 @@ class ProvenanceGraph:
                     recipe = None
                 else:
                     break
-            steps.add(type(applied.operation))
             stored = self._revisions[parent]
-        return stored, recipe, steps
+        return stored, recipe
 
-    def apply_layout(
+    def rename(
         self,
-        edits: Mapping[str, RenameOperation | TransposeOperation],
+        uid: str,
+        operation: RenameOperation,
         *,
         read_layout: Callable[[str], tuple[Hashable | None, tuple[Hashable, ...]]]
         | None = None,
-        snapshots: tuple[str, ...] = (),
-        install_peers: AbstractContextManager[Installation] | None = None,
+        install_snapshot: AbstractContextManager[Installation] | None = None,
     ) -> None:
-        """Edit accepted arrays together without completing a pending calculation."""
-        from erlab._provenance._operations import RenameOperation, TransposeOperation
+        """Rename the accepted arrays without completing a pending calculation."""
+        from erlab._provenance._operations import RenameOperation
 
         generation = self._write_generation()
         result = _Evaluation()
-        for uid, operation in edits.items():
-            if not isinstance(operation, RenameOperation | TransposeOperation):
-                raise TypeError("Only a name or dimension order can change here.")
-            entry = self._entries[uid]
-            previous = entry.source_revision_id
-            source = self._displayed[previous]
-            rename = operation if isinstance(operation, RenameOperation) else None
-
-            stored, recipe, previous_steps = self._layout_base(entry)
-            # A later input edit invalidates an Undo identity. Its pending
-            # calculation can still have the same name and dimension order.
-            unchanged = entry.recipe is source.stored.recipe or uid in self._declared
-            base = source.stored.layout_input if unchanged and previous_steps else None
-            if (
-                rename is not None
-                and read_layout is not None
-                and (saved := source.saved_view) is not None
-            ):
-                changed: _Payload = _RenamedCheckpoint(saved, rename.name)
-                if base is None:
-                    reader = typing.cast("CheckpointReader", saved.payload)
-                    old_name, old_dims = read_layout(reader.key)
-                else:
-                    old_name, old_dims = base.name, base.dims
-                name, dims = rename.name, old_dims
-            else:
-                data = source.data
-                old_name, old_dims = data.name, data.dims
-                changed = protected_data(operation.apply(data))
-                name, dims = changed.name, changed.dims
-            if base is None:
-                base = SourceLayout(
-                    old_name,
-                    old_dims,
-                    entry.revision_id if entry.revision_id != previous else None,
-                    previous if previous_steps else None,
-                )
-            # The input before a replayed layout can be unavailable. Keep
-            # the latest explicit name and order without reading that array.
-            if base.source is None:
-                previous_steps.clear()
-            elif (
-                unchanged
-                and name == base.name
-                and dims == base.dims
-                and (original := self._revisions.get(base.source)) is not None
-            ):
-                stored, recipe = original, original.recipe
-                previous_steps.clear()
-            steps = base.changes(name, dims, previous_steps)
-            key = stored.record.revision_id
-            binding = self._previous_step(key, recipe)
-            for step in steps:
-                key = uuid.uuid4().hex
-                stored = result.revisions[key] = self._record_unary(
-                    stored, key, step, binding, data_role="source"
-                )
-                bound = stored.recipe
-                if not isinstance(bound, Recipe) or bound._captured.inputs != (
-                    ("data", binding),
-                ):
-                    raise ValueError("A layout change cannot select another input.")
-                if base.source is None or unchanged:
-                    stored.layout_input = base
-                binding = EarlierStep(key)
-            if not steps:
-                result.revisions[key] = stored
-            raw = shown = key, changed
-            if view := self.display_filter(uid):
-                # Keep the accepted pixels. A changed filter has its own identity.
-                display = self._displayed[entry.revision_id]
-                filtered: _Payload = (
-                    _RenamedCheckpoint(saved, rename.name)
-                    if rename is not None and (saved := display.saved_view) is not None
-                    else protected_data(operation.apply(display.data))
-                )
-                if (
-                    not steps
-                    and base.displayed is not None
-                    and (original := self._revisions.get(base.displayed)) is not None
-                    and original.display_filter == view
-                    and isinstance(original.record.producer, Application)
-                    and original.record.producer.operands[0][1] == key
-                ):
-                    result.revisions[base.displayed] = original
-                    shown = base.displayed, filtered
-                else:
-                    target = uuid.uuid4().hex
-                    stage = self._record_unary(stored, target, view, binding)
-                    stage.reuse_image(display.stored)
-                    result.revisions[target] = stage
-                    shown = target, filtered
-            result.entries[uid] = _EntryResult(raw, shown, rename=rename)
-            result.retained_recipes[uid] = (
-                None if uid in self._declared else stored.recipe if steps else recipe
-            )
 
         def check_current() -> None:
             if self._generation != generation:
-                raise _SupersededEvaluation("An input changed during the layout edit")
+                raise _SupersededEvaluation("An input changed during the rename")
 
-        self._publish(
-            result,
-            check_current=check_current,
-            install_peers=install_peers,
-            snapshots=snapshots,
-        )
+        if install_snapshot is not None:
+            self._publish(
+                result,
+                check_current=check_current,
+                install_peers=install_snapshot,
+                snapshots=(uid,),
+            )
+            return
+
+        entry = self._entries[uid]
+        previous = entry.source_revision_id
+        source = self._displayed[previous]
+        stored, recipe = self._rename_base(entry)
+        renamed = stored.record.revision_id != previous
+        # A later input edit invalidates an Undo identity. Its pending
+        # calculation can still have the same name.
+        unchanged = entry.recipe is source.stored.recipe or uid in self._declared
+        base = source.stored.layout_input if unchanged and renamed else None
+        if read_layout is not None and (saved := source.saved_view) is not None:
+            changed: _Payload = _RenamedCheckpoint(saved, operation.name)
+            reader = typing.cast("CheckpointReader", saved.payload)
+            old_name = base.name if base is not None else read_layout(reader.key)[0]
+        else:
+            data = source.data
+            old_name = data.name
+            changed = protected_data(operation.apply(data))
+        if base is None:
+            base = SourceLayout(
+                old_name,
+                displayed=entry.revision_id if entry.revision_id != previous else None,
+                source=previous if renamed else None,
+            )
+        # The input before a replayed rename can be unavailable. In that
+        # case retain the explicit name without reading the original array.
+        undo = operation.name == base.name
+        if undo and base.source is not None:
+            original = self._revisions.get(base.source)
+            if unchanged and original is not None:
+                stored, recipe = original, original.recipe
+            else:
+                undo = False
+        key = stored.record.revision_id
+        binding = self._previous_step(key, recipe)
+        if not undo:
+            key = uuid.uuid4().hex
+            step = RenameOperation(name=operation.name, as_layout=True)
+            stored = self._record_unary(stored, key, step, binding, data_role="source")
+            recipe = stored.recipe
+            if not isinstance(recipe, Recipe) or recipe._captured.inputs != (
+                ("data", binding),
+            ):
+                raise ValueError("A rename cannot select another input.")
+            if base.source is None or unchanged:
+                stored.layout_input = base
+            binding = EarlierStep(key)
+        result.revisions[key] = stored
+        raw = shown = key, changed
+        if view := self.display_filter(uid):
+            # Keep the accepted pixels. A changed filter has its own identity.
+            display = self._displayed[entry.revision_id]
+            filtered: _Payload = (
+                _RenamedCheckpoint(saved, operation.name)
+                if (saved := display.saved_view) is not None
+                else protected_data(operation.apply(display.data))
+            )
+            if (
+                undo
+                and base.displayed is not None
+                and (original := self._revisions.get(base.displayed)) is not None
+                and original.display_filter == view
+                and isinstance(original.record.producer, Application)
+                and original.record.producer.operands[0][1] == key
+            ):
+                result.revisions[base.displayed] = original
+                shown = base.displayed, filtered
+            else:
+                target = uuid.uuid4().hex
+                stage = self._record_unary(stored, target, view, binding)
+                stage.reuse_image(display.stored)
+                result.revisions[target] = stage
+                shown = target, filtered
+        result.entries[uid] = _EntryResult(raw, shown, rename=operation)
+        result.retained_recipes[uid] = None if uid in self._declared else recipe
+        self._publish(result, check_current=check_current)
 
     def _apply_unary_steps(
         self,
@@ -6825,7 +6785,7 @@ class ProvenanceGraph:
             stored, binding, key, view, raw[1].dims
         )
         shown = key, self._apply_display(filtered, raw[1])
-        result.entries[uid] = _EntryResult(raw, shown)
+        result.entries[uid] = replace(result.entries[uid], source=raw, displayed=shown)
 
     def _check_recipes(self, recipes: Mapping[str, Recipe | FileLoad | None]) -> None:
         """Validate dependencies after the whole selection changes."""
@@ -11662,10 +11622,7 @@ class ProvenanceGraph:
         else:
             primary = step._captured.inputs[0][1]
             operation = step._captured.operation
-            if mode != "displayed" and operation.frame_action() in (
-                "layout",
-                "storage",
-            ):
+            if mode != "displayed" and operation.frame_action() == "storage":
                 original, array = result.values[primary]
                 compatible = self._frame_steps((operation,), array)
                 if (

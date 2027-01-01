@@ -27,7 +27,7 @@ from erlab._provenance._model import (
     public_data,
     selection,
 )
-from erlab._provenance._operations import IselOperation, SelectCoordOperation
+from erlab._provenance._operations import SelectCoordOperation, SqueezeOperation
 from erlab.interactive.imagetool._colorlevels import (
     finite_percentile_limits,
     resolve_image_levels,
@@ -1295,19 +1295,18 @@ class ItoolPlotItem(pg.PlotItem):
             )
         )
 
-    def _selection_operations(self, cursor: int) -> tuple[ToolProvenanceOperation, ...]:
-        operations: list[ToolProvenanceOperation] = []
-        if singleton_indexers := self.slicer_area._tool_source_singleton_indexers():
-            operations.append(IselOperation(kwargs=singleton_indexers))
-        operations.extend(
-            self.array_slicer.selection_operations(cursor, self.display_axis)
+    def _selection_operations(
+        self, cursor: int, *, transpose: bool = False
+    ) -> tuple[ToolProvenanceOperation, ...]:
+        operations = self.array_slicer.selection_operations(
+            cursor, self.display_axis, transpose=transpose
         )
         if (
             QtCore.Qt.KeyboardModifier.AltModifier
             in QtWidgets.QApplication.queryKeyboardModifiers()
         ):
-            operations.extend(self._crop_operations)
-        return tuple(operations)
+            return (*operations, *self._crop_operations)
+        return operations
 
     def selection_code_for_cursor(self, cursor: int) -> str:
         """Return the physical cursor selection as chained xarray operations."""
@@ -1329,17 +1328,17 @@ class ItoolPlotItem(pg.PlotItem):
             Name to fall back to if the data is not linked to a watched variable in a
             notebook. By default, uses "data".
         """
-        data_name = self.slicer_area.watched_data_name
-        if not data_name:
-            data_name = placeholder
-        if not data_name:
-            return self.selection_code_for_cursor(self.slicer_area.current_cursor)
-        operations = self._selection_operations(self.slicer_area.current_cursor)
-        return (
-            operations_expression_code(operations, data_name)
-            if operations
-            else data_name
+        return self._selection_code(
+            self._selection_operations(self.slicer_area.current_cursor), placeholder
         )
+
+    def _selection_code(
+        self, operations: Sequence[ToolProvenanceOperation], placeholder: str = "data"
+    ) -> str:
+        data_name = self.slicer_area.watched_data_name or placeholder
+        if not data_name:
+            return operations_expression_code(operations, "data").removeprefix("data")
+        return operations_expression_code(operations, data_name) or data_name
 
     def make_tool_source_spec(
         self, *, transpose: bool = False, squeeze: bool = False
@@ -1353,7 +1352,7 @@ class ItoolPlotItem(pg.PlotItem):
         Parameters
         ----------
         transpose
-            Whether to append a transpose step for the opened tool.
+            Whether to reverse the selected dimensions for the opened tool.
         squeeze
             Whether to append a squeeze step for singleton dimensions.
 
@@ -1369,9 +1368,16 @@ class ItoolPlotItem(pg.PlotItem):
     def _tool_selection(
         self, *, transpose: bool = False, squeeze: bool = False
     ) -> tuple[ToolProvenanceSpec, xr.DataArray]:
-        source = selection(*self._selection_operations(self.slicer_area.current_cursor))
+        source = selection(
+            *self._selection_operations(
+                self.slicer_area.current_cursor, transpose=transpose
+            )
+        )
         data = self.slicer_area._tool_input(source)
-        return source.selected_view(data, transpose=transpose, squeeze=squeeze)
+        if squeeze and 1 in data.shape:
+            operation = SqueezeOperation()
+            return source.append_operations(operation), operation.apply(data)
+        return source, data
 
     @staticmethod
     def _bind_tool_source_input(
@@ -1670,7 +1676,9 @@ class ItoolPlotItem(pg.PlotItem):
             source, data = self._tool_selection()
             try:
                 tool = erlab.interactive.goldtool(
-                    data, data_name=self.get_selection_code(), execute=False
+                    data,
+                    data_name=self._selection_code(source.operations),
+                    execute=False,
                 )
                 self._bind_tool_source_input(tool, source)
                 self.slicer_area.add_tool_window(tool)
@@ -1692,7 +1700,7 @@ class ItoolPlotItem(pg.PlotItem):
                 )
                 return
             tool = erlab.interactive.restool(
-                data, data_name=self.get_selection_code(), execute=False
+                data, data_name=self._selection_code(source.operations), execute=False
             )
             self._bind_tool_source_input(tool, source)
             self.slicer_area.add_tool_window(tool)
@@ -1703,7 +1711,7 @@ class ItoolPlotItem(pg.PlotItem):
             source, data = self._tool_selection(transpose=True)
             tool = erlab.interactive.dtool(
                 data,
-                data_name=self.get_selection_code(),
+                data_name=self._selection_code(source.operations),
                 execute=False,
             )
             self._bind_tool_source_input(tool, source)
@@ -1721,7 +1729,7 @@ class ItoolPlotItem(pg.PlotItem):
                 )
                 return
             tool = erlab.interactive.dntool(
-                data, data_name=self.get_selection_code(), execute=False
+                data, data_name=self._selection_code(source.operations), execute=False
             )
             self._bind_tool_source_input(tool, source)
             self.slicer_area.add_tool_window(tool)
@@ -1731,7 +1739,7 @@ class ItoolPlotItem(pg.PlotItem):
         source, data = self._tool_selection(squeeze=True)
         tool = erlab.interactive.ftool(
             data,
-            data_name=self.get_selection_code(),
+            data_name=self._selection_code(source.operations),
             execute=False,
         )
         self._bind_tool_source_input(tool, source)

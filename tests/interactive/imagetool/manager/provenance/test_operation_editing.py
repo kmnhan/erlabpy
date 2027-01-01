@@ -2119,7 +2119,17 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
     with manager_context() as manager:
         open_netcdf_scans(qtbot, manager, [path])
         node = manager._node_for_target(0)
-        node.slicer_area.transpose_act.trigger()
+
+        def transpose():
+            manager._operations.submit(
+                TransposeOperation(),
+                {"data": Follow(node.uid)},
+                placement="replace",
+                destination=node.uid,
+                output_name="transposed",
+            )
+
+        transpose()
         graph = manager._operations.graph
 
         interim = tmp_path / "interim.nc"
@@ -2159,7 +2169,7 @@ def test_native_file_load_dialog_edits_its_recorded_revision(
             if action in {"change_path", "republished"}:
                 dialog.path_edit.setText(str(new_path))
                 if action == "republished":
-                    node.slicer_area.transpose_act.trigger()
+                    transpose()
                     republished = graph.source_revision(node.uid)
                     assert graph.owned_file_loads(node.uid) == (original_load,)
             elif action == "change_settings":
@@ -2495,10 +2505,12 @@ def test_batch_file_edit_uses_one_version_for_native_and_replayed_inputs(
         assert graph.revision_ids == before
         assert graph.workspace_version == version
         assert not manager.is_workspace_modified
-        xr.testing.assert_identical(native.current_source_data(), scan.T)
+        xr.testing.assert_identical(native.current_source_data(), scan)
+        assert native.slicer_area.array_slicer.physical_dims == ("y", "x")
         xr.testing.assert_identical(replayed.current_source_data(), scan)
         apply()
-        xr.testing.assert_identical(native.current_source_data(), (scan + 2).T)
+        xr.testing.assert_identical(native.current_source_data(), scan + 2)
+        assert native.slicer_area.array_slicer.physical_dims == ("y", "x")
         expected = scan + 2 if replace_during == "file_load" else scan + 5
         xr.testing.assert_identical(replayed.current_source_data(), expected)
 
@@ -2556,7 +2568,8 @@ def test_native_file_history_edit_batches_native_and_legacy_peers(
             (load,) = graph.owned_file_loads(node.uid)
             assert isinstance(load.producer, FileLoad)
             assert pathlib.Path(load.producer.source.path) == new_dir / paths[i].name
-            xr.testing.assert_identical(node.current_source_data(), (scan + i + 100).T)
+            xr.testing.assert_identical(node.current_source_data(), scan + i + 100)
+            assert node.slicer_area.array_slicer.physical_dims == ("y", "x")
         (load,) = graph.owned_file_loads(legacy.uid)
         assert isinstance(load.producer, FileLoad)
         assert pathlib.Path(load.producer.source.path) == new_dir / paths[2].name
@@ -3360,16 +3373,20 @@ def test_selection_edit_accepts_the_input_it_used(manager_context, monkeypatch, 
         assert graph.dependency_status(node.uid) == "current"
         expected = edit.apply(parent.slicer_area.displayed_data)
         xr.testing.assert_identical(
-            node.current_public_data(), expected.T.rename("cut") if layout else expected
+            node.current_public_data(), expected.rename("cut") if layout else expected
         )
+        if layout:
+            assert node.slicer_area.array_slicer.physical_dims == expected.dims[::-1]
 
         parent.slicer_area.apply_filter_operation(None, emit_edited=True)
         assert graph.is_stale(node.uid)
         assert manager._lineage_controller._refresh_source_chain_to_uid(node.uid)
         expected = edit.apply(scan)
         xr.testing.assert_identical(
-            node.current_public_data(), expected.T.rename("cut") if layout else expected
+            node.current_public_data(), expected.rename("cut") if layout else expected
         )
+        if layout:
+            assert node.slicer_area.array_slicer.physical_dims == expected.dims[::-1]
 
 
 @pytest.mark.parametrize("replace", [False, True])

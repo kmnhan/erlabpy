@@ -136,7 +136,9 @@ Watched notebook rows reopen disconnected. Recreate their variables and follow
 
 Try opening the workspace normally first. If the latest save was
 interrupted, the Manager can open an earlier complete save when one is
-available. Check the last changes you made and save a copy under a new name.
+available. If the Manager opens an earlier save, check your latest changes.
+Use {guilabel}`Save As` to keep the recovered session in a separate file.
+The original file may still contain newer data.
 
 If HDF5 still reports that the file is **open for writing** after a crash,
 a write marker may remain.

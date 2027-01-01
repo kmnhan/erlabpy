@@ -2561,7 +2561,7 @@ def test_frame_corrections_survive_layout(manager_context, watched, layout):
         if layout == "rename":
             expected = expected.rename("cut")
         if layout == "transpose":
-            expected = expected.T
+            assert area.array_slicer.physical_dims == ("y", "x")
         xr.testing.assert_identical(area.displayed_data, expected)
         assert area.data_chunked == (layout == "chunk")
 
@@ -2595,7 +2595,7 @@ def test_corrected_watch_releases_unused_frames(manager_context):
         )
 
 
-def test_watched_transpose_exports_the_public_view(manager_context, monkeypatch):
+def test_watched_transpose_exports_the_physical_array(manager_context, monkeypatch):
     scan = xr.DataArray(np.arange(24).reshape(6, 4), dims=("x", "y"), name="raw")
     with manager_context() as manager:
         manager._data_watched_update("scan", "kernel", scan)
@@ -2618,7 +2618,8 @@ def test_watched_transpose_exports_the_public_view(manager_context, monkeypatch)
             assert len(copied) == 1
             namespace = _exec_generated_code(copied.pop(), {name: frame})
             shown = node.slicer_area.displayed_data
-            xr.testing.assert_identical(shown, frame.T.astype(float).rename("cut"))
+            assert node.slicer_area.array_slicer.physical_dims == ("y", "x")
+            xr.testing.assert_identical(shown, frame.astype(float).rename("cut"))
             xr.testing.assert_identical(namespace["derived"], shown)
 
 
@@ -2682,6 +2683,7 @@ def test_frame_with_new_axes_resets_only_incompatible_layout(
         if watched:
             assert node.watched
         xr.testing.assert_identical(node.current_source_data(), volume.rename("cut"))
+        assert node.slicer_area.array_slicer.physical_dims == volume.dims
         send(volume + 1)
         xr.testing.assert_identical(
             node.current_source_data(), (volume + 1).rename("cut")
@@ -2708,8 +2710,10 @@ def test_new_frame_keeps_layout_out_of_calculations(manager_context, tmp_path, w
                 row = item.data(0, manager_details_panel._METADATA_DERIVATION_ROW_ROLE)
                 assert row.operation is None
             xr.testing.assert_identical(
-                node.current_source_data(), expected.T.rename("cut")
+                node.current_source_data(), expected.rename("cut")
             )
+            area = manager.get_imagetool(node.uid).slicer_area
+            assert area.array_slicer.physical_dims == ("y", "x")
 
         send(scan)
         node = manager._node_for_target(0)
@@ -2743,9 +2747,8 @@ def test_layout_before_reading_a_lazy_scan(manager_context, read_before_frame):
             manager._operations.observe(node)
         incoming = scan.compute() + 2
         node.slicer_area.replace_source_data(incoming)
-        xr.testing.assert_identical(
-            node.current_source_data(), incoming.transpose("y", "x", "z").rename("cut")
-        )
+        xr.testing.assert_identical(node.current_source_data(), incoming.rename("cut"))
+        assert node.slicer_area.array_slicer.physical_dims == ("y", "x", "z")
 
 
 @pytest.mark.parametrize("observed", [False, True])

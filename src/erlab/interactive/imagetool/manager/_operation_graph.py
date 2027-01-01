@@ -51,8 +51,8 @@ from erlab._provenance._operations import (
     ExtensionRoutineOperation,
     PythonOperation,
     RenameOperation,
-    TransposeOperation,
 )
+from erlab._provenance._records import DisplayFilter
 from erlab._provenance._revisions import (
     _InputLabel,
     _InputLabels,
@@ -93,7 +93,7 @@ if typing.TYPE_CHECKING:
         ScriptInputDataRole,
         ToolProvenanceOperation,
     )
-    from erlab._provenance._records import DisplayFilter, ToolInput, WatchedInput
+    from erlab._provenance._records import ToolInput, WatchedInput
     from erlab.interactive._code_trust._api import _DocumentTrust
     from erlab.interactive.imagetool import ImageTool
     from erlab.interactive.imagetool.manager._extensions._catalog import _PinnedScript
@@ -120,7 +120,6 @@ class _Placement:
     output_name: str | None
     batch_label: str | None = None
     input_names: Mapping[str, str] | None = None
-    layout: AbstractContextManager[None] | None = None
     editor: _ManagedWindowNode | None = None
     reviewed_entries: tuple[CodeTrustEntry, ...] = ()
 
@@ -1132,9 +1131,7 @@ class _ManagedOperations(QtCore.QObject):
     @contextmanager
     def _install_snapshots(
         self,
-        changes: Mapping[
-            str, AbstractContextManager[None] | xr.DataArray | RenameOperation
-        ],
+        changes: Mapping[str, xr.DataArray | RenameOperation],
         *,
         keep_history: bool = False,
     ) -> Iterator[Installation]:
@@ -1155,86 +1152,49 @@ class _ManagedOperations(QtCore.QObject):
                     self._stage_revision(node, restore)
                     views.append((node, node._stage_rename(restore, change.name)))
                     continue
-                deliver = stages.enter_context(
-                    node._stage_data_installation(
-                        restore, keep_history=not isinstance(change, xr.DataArray)
-                    )
-                )
+                deliver = stages.enter_context(node._stage_data_installation(restore))
                 views.append((node, deliver))
                 with node.slicer_area.link_sync_suppressed():
-                    if isinstance(change, xr.DataArray):
-                        area = node.slicer_area
-                        layout = area._uncaptured_layout()
-                        area._install_data(
-                            self.graph.prepare_snapshot(change, layout),
-                            _accepted_image=True,
-                            source_replaced=True,
-                            _keep_layout=False,
-                        )
-                        area._source_input_layout = SourceLayout(
-                            change.name, change.dims
-                        )
-                        node.set_displayed_provenance(None, advance_snapshot=False)
-                        node._stage_snapshot_token()
-                        if keep_history and node.tracks_source_history:
-                            node.revision_id_for_role("source", rollback=restore)
-                        else:
-                            node._legacy_source_history_id = None
+                    area = node.slicer_area
+                    layout = area._uncaptured_layout()
+                    area._install_data(
+                        self.graph.prepare_snapshot(change, layout),
+                        _accepted_image=True,
+                        source_replaced=True,
+                    )
+                    area._source_input_layout = SourceLayout(change.name)
+                    node.set_displayed_provenance(None, advance_snapshot=False)
+                    node._stage_snapshot_token()
+                    if keep_history and node.tracks_source_history:
+                        node.revision_id_for_role("source", rollback=restore)
                     else:
-                        # The viewer can change axes without reading a whole scan.
-                        with change:
-                            node._stage_snapshot_token()
+                        node._legacy_source_history_id = None
             yield Installation(after_commit=publish)
             stages.close()
             restore.pop_all()
 
-    def apply_layout(
-        self,
-        edits: Sequence[
-            tuple[
-                _ManagedWindowNode,
-                RenameOperation | TransposeOperation,
-                AbstractContextManager[None],
-            ]
-        ],
-    ) -> None:
-        """Keep the windows and their undo transactions together until publication."""
+    def rename(self, node: _ManagedWindowNode, operation: RenameOperation) -> None:
+        """Rename a scan without materializing its delayed acquisition."""
         from erlab.interactive.imagetool.manager._workspace._revisions import (
             revision_layout,
         )
 
-        snapshots: dict[str, AbstractContextManager[None] | RenameOperation] = {}
-
-        with (
-            self.manager._workspace_controller.defer_saves(),
-            self.prepare_inputs() as rollback,
-            ExitStack() as placements,
-        ):
-            operations = {}
-            for node, operation, layout in edits:
-                uid = node.uid
-                if self.manager._tool_graph.nodes.get(uid) is not node:
-                    raise RuntimeError("The destination window closed before the edit")
-                if uid in operations or uid in snapshots:
-                    raise ValueError("Select each window only once.")
-                if not self.graph.needs_capture(uid) and (
-                    node.imagetool is None or node.slicer_area._has_delayed_acquisition
-                ):
-                    snapshots[uid] = (
-                        operation if isinstance(operation, RenameOperation) else layout
-                    )
-                    continue
+        with self.prepare_inputs() as rollback:
+            uid = node.uid
+            snapshot = None
+            if not self.graph.needs_capture(uid) and (
+                node.imagetool is None or node.slicer_area._has_delayed_acquisition
+            ):
+                snapshot = self._install_snapshots({uid: operation})
+            else:
                 self.observe(node, rollback)
-                operations[uid] = operation
-                self._placements[uid] = _Placement(None, None, None, layout=layout)
-                placements.callback(self._placements.pop, uid)
-            self.graph.apply_layout(
-                operations,
+            self.graph.rename(
+                uid,
+                operation,
                 read_layout=functools.partial(
                     self.revisions.checkpoint_layout, read_layout=revision_layout
                 ),
-                snapshots=tuple(snapshots),
-                install_peers=self._install_snapshots(snapshots) if snapshots else None,
+                install_snapshot=snapshot,
             )
             rollback.pop_all()
 
@@ -1338,9 +1298,6 @@ class _ManagedOperations(QtCore.QObject):
             if data is not None:
                 rollback.callback(self.revisions.discard_unpublished, key)
                 self.revisions.adopt_result(key, data, None, uid)
-                data = area._normalize_filter_result_for_dims(
-                    data, tuple(area._rendered_data.dims)
-                )
             displays.append(
                 renders.enter_context(
                     area._stage_display_filter(view, data, update=update)
@@ -1518,10 +1475,17 @@ class _ManagedOperations(QtCore.QObject):
     ) -> None:
         """Install an already calculated result through the usual graph transaction."""
         uid = destination if destination is not None else self.manager._next_node_uid()
+        options = (window_options or {}) if destination is None else None
+        display = None
+        if options and (state := options.get("state")) is not None:
+            display = DisplayFilter.from_workspace(
+                state.get("filter_operation"),
+                state.get("filter_input_dims") or calculation.data.dims,
+            )
         with self.prepare_inputs():
             self._placements[uid] = _Placement(
                 None,
-                (window_options or {}) if destination is None else None,
+                options,
                 output_name,
                 input_names=input_names,
             )
@@ -1530,6 +1494,7 @@ class _ManagedOperations(QtCore.QObject):
                     uid,
                     calculation,
                     replace_existing=destination is not None,
+                    display=display,
                     is_cancelled=is_cancelled,
                 )
             finally:
@@ -2017,7 +1982,6 @@ class _ManagedOperations(QtCore.QObject):
                     for update in updates:
                         uid = update.entry_id
                         placement = self._placements.get(uid)
-                        layout = placement.layout if placement else None
                         if uid in added and update.calculation is None:
                             rollback.callback(self._remove_uncommitted_window, uid)
                         elif update.calculation is None:
@@ -2033,7 +1997,7 @@ class _ManagedOperations(QtCore.QObject):
                             elif node.is_imagetool:
                                 if node.imagetool is None:
                                     self.manager.get_imagetool(uid)
-                                keep_history = layout is not None or (
+                                keep_history = (
                                     placement is None
                                     and node.slicer_area._can_keep_axis_history(
                                         update.data
@@ -2047,16 +2011,7 @@ class _ManagedOperations(QtCore.QObject):
                                         )
                                     )
                                 )
-                                if layout is not None:
-                                    # The graph has resolved all peers. Refreshing
-                                    # one window must not issue a second command.
-                                    blockers.enter_context(
-                                        node.slicer_area.link_sync_suppressed()
-                                    )
-                        with (
-                            batch_target(placement.batch_label if placement else None),
-                            layout if layout is not None else nullcontext(),
-                        ):
+                        with batch_target(placement.batch_label if placement else None):
                             self._install_row(
                                 update,
                                 placement,
@@ -2181,6 +2136,7 @@ class _ManagedOperations(QtCore.QObject):
         if update.revision.producer is None and (update.source_changed or node is None):
             spec = self.revisions.copy_provenance(update.revision.revision_id)
 
+        filter_installed = False
         if update.rename is not None:
             if node is None:
                 raise RuntimeError("The window closed before the rename")
@@ -2198,6 +2154,12 @@ class _ManagedOperations(QtCore.QObject):
             if node is None:
                 if destination is None or destination.window_options is None:
                     raise RuntimeError("The destination window is no longer available.")
+                if update.display is not None and options.get("state") is not None:
+                    options["_filter_checkpoint"] = (
+                        update.display.filter,
+                        update.display.data,
+                    )
+                    filter_installed = True
                 tool = self._result_window(update, options)
                 try:
                     if destination.parent is None:
@@ -2219,9 +2181,7 @@ class _ManagedOperations(QtCore.QObject):
                         tool.deleteLater()
                     raise
                 node = self.manager._node_for_target(uid)
-            elif (
-                destination is None or destination.layout is None
-            ) and self.graph.changes_storage_only(update):
+            elif self.graph.changes_storage_only(update):
                 # Only the backing changed. Figures can keep their snapshot
                 # references. A recalculated filter gets its own display token below.
                 with (
@@ -2249,12 +2209,13 @@ class _ManagedOperations(QtCore.QObject):
             )
         if update.source_changed:
             node.restore_current_revision_id(update.revision.revision_id)
-        if update.rename is not None or (
-            update.display is None and update.source_changed
+        if update.rename is None and (
+            update.display is not None or not update.source_changed
         ):
-            self._bind_display(node, update)
-        else:
-            self._install_display(node, update)
+            if not filter_installed:
+                self._install_display(node, update)
+            node._stage_displayed_snapshot_token(filtered=update.display is not None)
+        self._bind_display(node, update)
 
     def _install_display(
         self,
@@ -2276,8 +2237,6 @@ class _ManagedOperations(QtCore.QObject):
                     view=displayed.filter,
                     accept=True,
                 )
-        node._stage_displayed_snapshot_token(filtered=displayed is not None)
-        self._bind_display(node, update)
 
     def _bind_display(self, node: _ManagedWindowNode, update: EvaluatedEntry) -> None:
         displayed = update.display

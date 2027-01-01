@@ -661,11 +661,7 @@ class TransposeOperation(ArrayMethodOperation):
     method: typing.ClassVar[str] = "transpose"
 
     op: typing.Literal["transpose"] = "transpose"
-    as_layout: bool = pydantic.Field(default=False, exclude_if=lambda value: not value)
     dims: NullableProvenanceHashableTuple = None
-
-    def frame_action(self) -> typing.Literal["layout"] | None:
-        return "layout" if self.as_layout else None
 
     @classmethod
     def from_console_call(cls, call: ConsoleCall) -> ToolProvenanceOperation | None:

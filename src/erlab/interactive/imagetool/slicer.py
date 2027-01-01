@@ -366,7 +366,7 @@ class ArraySlicer(QtCore.QObject):
             the slicer from the public source array without disturbing the current view
             layout.
         keep_layout
-            Keep the current dimension order when the coordinates are compatible.
+            Keep the current dimension order when the axes match.
 
         Returns
         -------
@@ -386,6 +386,7 @@ class ArraySlicer(QtCore.QObject):
                 copy_values=copy_values,
                 copy_coords=not self._protect_values,
             )
+            self._source_dims = xarray_obj.dims
             self._dimension_mapping: dict[Hashable, Hashable] = {
                 f"{dim}_idx": dim
                 for dim in xarray_obj.dims
@@ -416,15 +417,17 @@ class ArraySlicer(QtCore.QObject):
         ):
             self._obj = self._obj.transpose(*preserve_dims)
 
-        if (obj_original is not None) and reset:
-            # If same coords, keep cursors
+        if obj_original is not None and reset:
+            # Changing the grid can reset cursors without changing the axes.
             if (
-                keep_layout or self._obj.dims == original_dims
-            ) and check_cursors_compatible(
+                keep_layout
+                and self._obj.dims != original_dims
+                and set(self._obj.dims) == set(original_dims)
+            ):
+                self._obj = self._obj.transpose(*original_dims)
+            if self._obj.dims == original_dims and check_cursors_compatible(
                 obj_original, self._to_physical_data(self._obj)
             ):
-                if set(self._obj.dims) == set(original_dims):
-                    self._obj = self._obj.transpose(*original_dims)
                 reset = False
             del obj_original
 
@@ -1364,6 +1367,10 @@ class ArraySlicer(QtCore.QObject):
             and self._obj.dims[axis] not in self._display_only_dims
         )
 
+    def _source_singleton_indexers(self) -> dict[Hashable, int]:
+        """Select singleton dimensions removed by validate_array."""
+        return {dim: 0 for dim in self._source_dims if dim not in self.physical_dims}
+
     def _selection_plan(
         self, cursor: int, disp: Sequence[int], *, prefer_qsel: bool = True
     ) -> tuple[str, dict[Hashable, typing.Any], tuple[Hashable, ...]]:
@@ -1380,26 +1387,43 @@ class ArraySlicer(QtCore.QObject):
         return "isel", indexers, binned_dims
 
     def selection_operations(
-        self, cursor: int, disp: Sequence[int], *, prefer_qsel: bool = True
+        self,
+        cursor: int,
+        disp: Sequence[int],
+        *,
+        prefer_qsel: bool = True,
+        transpose: bool = False,
     ) -> tuple[ToolProvenanceOperation, ...]:
         from erlab._provenance._operations import (
             IselOperation,
             QSelAggregationOperation,
             QSelOperation,
+            TransposeOperation,
         )
 
         method, kwargs, mean_dims = self._selection_plan(
             cursor, disp, prefer_qsel=prefer_qsel
         )
-        if not kwargs:
-            return ()
-        operations: list[ToolProvenanceOperation] = [
-            QSelOperation(kwargs=kwargs)
-            if method == "qsel"
-            else IselOperation(kwargs=kwargs)
-        ]
+        operations: list[ToolProvenanceOperation] = []
+        if singletons := self._source_singleton_indexers():
+            operations.append(IselOperation(kwargs=singletons))
+        if kwargs:
+            operations.append(
+                QSelOperation(kwargs=kwargs)
+                if method == "qsel"
+                else IselOperation(kwargs=kwargs)
+            )
         if mean_dims:
             operations.append(QSelAggregationOperation(dims=mean_dims, func="mean"))
+        # xslice keeps the surviving axes in renderer order, including side cuts
+        # whose horizontal and vertical axes are listed in the opposite order.
+        dims = tuple(
+            self.physical_dims[axis]
+            for axis in sorted(disp, reverse=transpose)
+            if self.dims[axis] not in self._display_only_dims
+        )
+        if dims != tuple(dim for dim in self._source_dims if dim in dims):
+            operations.append(TransposeOperation(dims=dims))
         return tuple(operations)
 
     def qsel_code(self, cursor: int, disp: Sequence[int]) -> str:

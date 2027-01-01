@@ -84,14 +84,7 @@ from erlab.interactive.imagetool._viewer_dialogs import (
 
 if typing.TYPE_CHECKING:
     import datetime
-    from collections.abc import (
-        Callable,
-        Hashable,
-        Iterable,
-        Iterator,
-        Mapping,
-        Sequence,
-    )
+    from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 
     import qtawesome
 
@@ -820,7 +813,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                     self.cursor_colors = cached_cursor_colors
                     for ax in self._materialized_axes():
                         ax.set_cursor_colors(self.cursor_colors)
-                    self.sigCursorColorsChanged.emit()
+                    self._emit_change(self.sigCursorColorsChanged)
         except Exception:
             self._secondary_plots_materialized = False
             raise
@@ -1013,16 +1006,21 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 state["cursor_colors"]
             ):
                 self.make_cursors(state["cursor_colors"], update=False)
-            self.sigCursorCountChanged.emit(self.n_cursors)
-            self.sigCursorColorsChanged.emit()
+            self._emit_change(self.sigCursorCountChanged, self.n_cursors)
+            self._emit_change(self.sigCursorColorsChanged)
             logger.debug("Restored cursor number and colors")
 
             self.set_current_cursor(state["current_cursor"], update=False)
             logger.debug("Restored current cursor")
 
-            self.array_slicer.state = state["slice"]
-            self.sigBinChanged.emit(
-                self.current_cursor, tuple(range(self._rendered_data.ndim))
+            # The slicer emits sigTwinChanged when it restores the coordinates.
+            with QtCore.QSignalBlocker(self.array_slicer):
+                self.array_slicer.state = state["slice"]
+            self._emit_change(self.sigTwinChanged)
+            self._emit_change(
+                self.sigBinChanged,
+                self.current_cursor,
+                tuple(range(self._rendered_data.ndim)),
             )
             for ax in self._materialized_axes():
                 if ax.is_image:
@@ -1096,7 +1094,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self.cursor_colors = [pg.mkColor(c) for c in state["cursor_colors"]]
             for ax in self._materialized_axes():
                 ax.set_cursor_colors(self.cursor_colors)
-            self.sigCursorColorsChanged.emit()
+            self._emit_change(self.sigCursorColorsChanged)
             logger.debug("Reapplied saved cursor colors")
 
         if self._rendered_data.dims != previous_dims:
@@ -1435,28 +1433,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
     @property
     def displayed_data(self) -> xr.DataArray:
         """Return the public data values committed for derived outputs."""
+        if self._accepted_filter_provenance_operation is None:
+            return self._persistence_data()
         accepted = self._accepted_data_for_dims(tuple(self._rendered_data.dims))
         return self._public_data(self._restore_public_source_layout(accepted))
-
-    def _public_source_dims_for_current_layout(
-        self, order: Sequence[Hashable] | None = None
-    ) -> tuple[Hashable, ...]:
-        """Merge the saved slicer order with source-only singleton dimensions."""
-        layout_dims = tuple(
-            dim
-            for dim in (self.array_slicer.physical_dims if order is None else order)
-            if dim != "stack_dim" or dim in self._data.dims
-        )
-        if any(dim not in self._data.dims for dim in layout_dims):
-            raise ValueError(
-                "Slicer layout contains a dimension absent from source data"
-            )
-        layout_dim_set = set(layout_dims)
-        ordered_layout_dims = iter(layout_dims)
-        return tuple(
-            next(ordered_layout_dims) if dim in layout_dim_set else dim
-            for dim in self._data.dims
-        )
 
     @property
     def _source_image_cast(self) -> bool | None:
@@ -1467,9 +1447,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _uncaptured_layout(self) -> tuple[ToolProvenanceOperation, ...]:
         """Report the view of a scan before the graph has captured its first frame."""
-        return self._source_input_layout.changes(
-            self._data.name, self._public_source_dims_for_current_layout()
-        )
+        return self._source_input_layout.changes(self._data.name)
 
     def _restore_public_source_layout(self, data: xr.DataArray) -> xr.DataArray:
         """Undo slicer-only dimension normalization for a public data result."""
@@ -1477,7 +1455,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         public = erlab.interactive.imagetool.slicer._drop_unmatched_stack_dim(
             public, self._data
         )
-        target_dims = self._public_source_dims_for_current_layout()
+        target_dims = self._data.dims
         missing_dims = tuple(dim for dim in target_dims if dim not in public.dims)
         if any(self._data.sizes[dim] != 1 for dim in missing_dims):
             raise ValueError(
@@ -1513,11 +1491,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
 
     def _tool_source_singleton_indexers(self) -> dict[Hashable, int]:
         """Select source dimensions omitted from the displayed axes."""
-        return {
-            dim: 0
-            for dim, size in self._data.sizes.items()
-            if size == 1 and dim not in self.array_slicer.physical_dims
-        }
+        return self.array_slicer._source_singleton_indexers()
 
     @property
     def has_active_filter(self) -> bool:
@@ -1547,11 +1521,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._emit_change(self.sigDisplayedProvenanceChanged)
 
     def _persistence_data(self) -> xr.DataArray:
-        source = self._data_aligned_to_dims(self._data, tuple(self._rendered_data.dims))
-        return self._public_data(self._restore_public_source_layout(source))
+        return self._public_data(self._data.copy(deep=False))
 
     def persistence_data_and_state(self) -> tuple[xr.DataArray, ImageSlicerState]:
-        """Return public source data in the saved slicer layout and its state."""
+        """Return the source in physical order and the separate view state."""
         return self._persistence_data(), self.state
 
     def displayed_live_source_spec(
@@ -1617,21 +1590,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
         routine_source = (
             None if manager is None else manager._extensions.execution.routine_source
         )
-        return self._data_aligned_to_dims(
-            view.apply(data, routine_source=routine_source), dims
+        result = view.apply(data, routine_source=routine_source)
+        return (
+            result if result.dims == dims else self._data_aligned_to_dims(result, dims)
         )
-
-    def _replacement_display_dims(self, data: xr.DataArray) -> tuple[Hashable, ...]:
-        validated = erlab.interactive.imagetool.slicer.ArraySlicer.validate_array(
-            data,
-            copy_values=False,
-        )
-        if erlab.interactive.imagetool.slicer.check_cursors_compatible(
-            self.displayed_data,
-            data,
-        ):
-            return tuple(self._rendered_data.dims)
-        return tuple(validated.dims)
 
     def _restore_filter_operation_from_state(
         self,
@@ -2085,51 +2047,27 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._next_states.clear()
         self._emit_change(self.sigHistoryChanged)
 
+    @staticmethod
     @contextlib.contextmanager
-    def _stage_axis_change(
-        self,
-        order: Sequence[Hashable],
-        entry: _history.HistoryEntry | None,
-        *,
-        undo: bool | None = None,
-        keep_pending: bool = False,
-    ) -> Iterator[None]:
-        """Move the cursors, annotations and history before publishing a transpose."""
-        if undo is None and entry is not None:
-            self.begin_history_entry(entry.transaction_id)
-        with self.history_suppressed():
-            for plot in self._materialized_images():
-                plot.remove_guidelines()
-                plot.clear_rois()
-            slicer = self.array_slicer
-            with QtCore.QSignalBlocker(slicer):
-                for axis, dim in enumerate(order):
-                    old = slicer.physical_dims.index(dim)
-                    if axis != old:
-                        slicer.swap_axes(axis, old)
-            self._emit_change(self.sigDisplayedLayoutChanged)
+    def _stage_views(areas: Iterable[ImageSlicerArea]) -> Iterator[None]:
+        """Finish linked view and history edits before notifying any observer."""
+        with contextlib.ExitStack() as stages, contextlib.ExitStack() as rollback:
+            signals = []
+            for area in areas:
+                signals.append(
+                    stages.enter_context(area._stage_data_change(keep_history=True))
+                )
+                rollback.callback(area._set_state, area.state)
             yield
-        if entry is None:
-            return
-        if undo is None:
-            self.finalize_history_entry(keep_pending=keep_pending)
-            return
-        source, destination = (
-            (self._prev_states, self._next_states)
-            if undo
-            else (self._next_states, self._prev_states)
-        )
-        source.remove(entry)
-        destination.append(entry)
-        if not _history.entry_matches_current(entry, self.state, undo=not undo):
-            self._apply_history_entry(entry, undo=undo)
-        self._emit_change(self.sigHistoryChanged)
+            rollback.pop_all()
+        for deliver in signals:
+            deliver()
 
     def _can_keep_axis_history(self, data: xr.DataArray) -> bool:
         """Keep linked Undo and Redo when the same grid receives a new result."""
         return (
             self._data.sizes == data.sizes
-            and tuple(self._persistence_data().dims) == data.dims
+            and self._data.dims == data.dims
             and any(
                 entry.transaction_id is not None
                 and ("slice", "dims") in entry.changed_paths
@@ -2138,76 +2076,41 @@ class ImageSlicerArea(QtWidgets.QWidget):
             )
         )
 
-    def _restore_layout(self, entry: _history.HistoryEntry, *, undo: bool) -> bool:
-        """Apply the inverse of a managed axis change to its original peers."""
-        from erlab._provenance._operations import TransposeOperation
-
-        manager = self._manager_instance if self._in_manager else None
-        if (
-            manager is None
-            or manager.node_from_slicer_area(self) is None
-            or entry.before_state["slice"]["dims"] == entry.after_state["slice"]["dims"]
-            or (
-                "stack_dim" not in self._data.dims
-                and "stack_dim" in self.array_slicer.physical_dims
-            )
+    def _restore_history(self, *, undo: bool) -> None:
+        self.end_history_group()
+        source, destination = self._prev_states, self._next_states
+        if not undo:
+            source, destination = destination, source
+        if not source:
+            return
+        entry = source[-1]
+        linked_swap = (
+            entry.transaction_id is not None
+            and ("slice", "dims") in entry.changed_paths
+        )
+        with (
+            self._stage_views((self, *self.linked_slicers))
+            if linked_swap
+            else contextlib.nullcontext()
         ):
-            return False
-        targets = []
-        peers = tuple(self.linked_slicers) if entry.transaction_id is not None else ()
-        for area in (self, *peers):
-            node = manager.node_from_slicer_area(area)
-            if node is None:
-                continue
-            previous = (
-                entry if area is self else area._linked_history_entry(entry, undo=undo)
-            )
-            if previous is None:
-                continue
-            state = previous.before_state if undo else previous.after_state
-            physical = dict(
-                zip(
-                    area.array_slicer._obj.dims,
-                    area.array_slicer.physical_dims,
-                    strict=True,
-                )
-            )
-            order = [physical[k] for k in state["slice"]["dims"]]
-            dims = area._public_source_dims_for_current_layout(order)
-            change = area._stage_axis_change(order, previous, undo=undo)
-            targets.append((node, TransposeOperation(dims=dims), change))
-        manager._operations.apply_layout(targets)
-        return True
+            self._apply_history_entry(entry, undo=undo)
+            destination.append(source.pop())
+            self._propagate_history_entry(entry, undo=undo)
+            self._emit_change(self.sigHistoryChanged)
 
     @QtCore.Slot()
     @_manager_command
     @suppress_history
     def undo(self) -> None:
         """Undo the most recent action."""
-        self.end_history_group()
-        if self.undoable:  # pragma: no branch
-            if self._restore_layout(self._prev_states[-1], undo=True):
-                return
-            entry = self._prev_states[-1]
-            self._apply_history_entry(entry, undo=True)
-            self._next_states.append(self._prev_states.pop())
-            self._propagate_history_entry(entry, undo=True)
-            self._emit_change(self.sigHistoryChanged)
+        self._restore_history(undo=True)
 
     @QtCore.Slot()
     @_manager_command
     @suppress_history
     def redo(self) -> None:
         """Redo the most recently undone action."""
-        self.end_history_group()
-        if self.redoable:  # pragma: no branch
-            if self._restore_layout(self._next_states[-1], undo=False):
-                return
-            entry = self._next_states[-1]
-            self._apply_history_entry(entry, undo=False)
-            self._prev_states.append(self._next_states.pop())
-            self._propagate_history_entry(entry, undo=False)
-            self._emit_change(self.sigHistoryChanged)
+        self._restore_history(undo=False)
 
     def history_states(
         self, *, finalize_pending: bool = True
@@ -2584,7 +2487,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 for ax in self._materialized_axes():
                     self.cursor_colors[cursor_idx] = color
                     ax.set_cursor_color(cursor_idx, color)
-            self.sigCursorColorsChanged.emit()
+            self._emit_change(self.sigCursorColorsChanged)
 
     @QtCore.Slot(int, object)
     @QtCore.Slot(object, object)
@@ -2764,7 +2667,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.current_cursor = cursor
         if update:
             self.refresh_current()
-        self.sigCurrentCursorChanged.emit(cursor)
+        self._emit_change(self.sigCurrentCursorChanged, cursor)
 
     def _close_data_resource_cache(self) -> None:
         """Close the current backend cache while keeping it reusable."""
@@ -2847,7 +2750,6 @@ class ImageSlicerArea(QtWidgets.QWidget):
         _file_call: FileReplayCall | None = None,
         _restore_file_checkpoint: bool = False,
         _accepted_image: bool = False,
-        _keep_layout: bool = True,
     ) -> None:
         """Prepare incoming data or install the exact image accepted by the graph."""
         data_resource_closer = (
@@ -2906,6 +2808,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self._file_path = path
         self._load_func = loader
 
+        keep_layout = hasattr(self, "_data") and self._data.dims == source.dims
         if hasattr(self, "_array_slicer") and hasattr(self, "_data"):
             n_cursors_old = self.n_cursors
             self._close_data_resource_cache()
@@ -2921,7 +2824,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         )
         self._source_input_dtype = dtype
         self._source_computed = computed
-        self._source_input_layout = SourceLayout(source.name, source.dims)
+        self._source_input_layout = SourceLayout(source.name)
         self._load_preparation_operations = operations
         call = _file_call
         if call is not None and not _accepted_image:
@@ -2965,7 +2868,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 if self._array_slicer._obj.ndim == _processed_ndim(self._data):
                     ndim_changed = False
                 cursors_reset = self._array_slicer.set_array(
-                    self._data, reset=True, copy_values=False, keep_layout=_keep_layout
+                    self._data, reset=True, copy_values=False, keep_layout=keep_layout
                 )
 
             else:
@@ -3030,7 +2933,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
             # This is needed if the data was reloaded and the levels were locked
             self.levels = cached_levels
 
-        if self._pending_display is None or not self._pending_display.keep_history:
+        if (
+            cursors_reset
+            or self._pending_display is None
+            or not self._pending_display.keep_history
+        ):
             self.flush_history()
         window = self.window()
         if (
@@ -3618,9 +3525,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
             self._install_data(data, source_replaced=True, **kwargs)
             return
 
-        filtered = self._filter_operation_result_for_data(
-            data, view, self._replacement_display_dims(data)
-        )
+        filtered = self._filter_operation_result_for_data(data, view, data.dims)
         self._install_data(data, **kwargs)
         self._emit_change(self.sigSourceDataChanged)
         self._apply_filter_result(
@@ -3828,6 +3733,10 @@ class ImageSlicerArea(QtWidgets.QWidget):
         emit_edited: bool = False,
     ) -> None:
         if filtered is not self._applied_filter_data:
+            if filtered.dims != self._rendered_data.dims:
+                filtered = self._data_aligned_to_dims(
+                    filtered, self._rendered_data.dims
+                )
             if self._in_manager:
                 filtered = protected_data(filtered)
             elif (
@@ -4227,20 +4136,11 @@ class ImageSlicerArea(QtWidgets.QWidget):
     @record_history
     def swap_axes(self, ax1: int, ax2: int) -> LinkSyncResult | None:
         manager = self._manager_instance if self._in_manager else None
-        if (
-            manager is None
-            or manager.node_from_slicer_area(self) is None
-            or any(
-                self.array_slicer.physical_dims[i] not in self._data.dims
-                for i in (ax1, ax2)
-            )
-        ):
+        if manager is None or manager.node_from_slicer_area(self) is None:
             self.array_slicer.swap_axes(ax1, ax2)
             return None
 
-        from erlab._provenance._operations import TransposeOperation
-
-        source_axes = tuple(self.data.dims)
+        source_axes = self.array_slicer.physical_dims
         pending = self._pending_history_entry
         linked = not self._link_sync_suppressed and (
             pending is None or pending.transaction_id is not None
@@ -4250,23 +4150,29 @@ class ImageSlicerArea(QtWidgets.QWidget):
                 self
             )
         peers = tuple(self.linked_slicers) if linked else ()
-        targets = []
+        changes = {}
         for area in (self, *peers):
-            peer = manager.node_from_slicer_area(area)
-            if peer is None:
-                continue
-            first = SlicerLinkProxy.convert_axis(source_axes, area, ax1)
-            second = SlicerLinkProxy.convert_axis(source_axes, area, ax2)
-            if first is None or second is None:
-                continue
-            order = list(area.array_slicer.physical_dims)
-            order[first], order[second] = order[second], order[first]
-            dims = area._public_source_dims_for_current_layout(order)
-            change = area._stage_axis_change(
-                order, pending, keep_pending=self._history_group_active
-            )
-            targets.append((peer, TransposeOperation(dims=dims), change))
-        manager._operations.apply_layout(targets)
+            dims = area.array_slicer.physical_dims
+            if source_axes[ax1] in dims and source_axes[ax2] in dims:
+                changes[area] = (
+                    dims.index(source_axes[ax1]),
+                    dims.index(source_axes[ax2]),
+                )
+        with self._stage_views(changes):
+            for area, axes in changes.items():
+                if pending is not None:
+                    area.begin_history_entry(pending.transaction_id)
+                with (
+                    area.history_suppressed(),
+                    QtCore.QSignalBlocker(area.array_slicer),
+                ):
+                    for plot in area._materialized_images():
+                        plot.remove_guidelines()
+                        plot.clear_rois()
+                    area.array_slicer.swap_axes(*axes)
+                    area._emit_change(area.sigShapeChanged)
+                if pending is not None:
+                    area.finalize_history_entry(keep_pending=self._history_group_active)
         return LinkSyncResult(sync=False)
 
     @QtCore.Slot()
@@ -4394,8 +4300,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
         if update:
             self._colorbar.cb.level_change()  # <- why is this required?
             self.refresh_current()
-            self.sigCursorCountChanged.emit(self.n_cursors)
-            self.sigCurrentCursorChanged.emit(self.current_cursor)
+            self._emit_change(self.sigCursorCountChanged, self.n_cursors)
+            self._emit_change(self.sigCurrentCursorChanged, self.current_cursor)
 
     @QtCore.Slot(int)
     @link_slicer
@@ -4417,8 +4323,8 @@ class ImageSlicerArea(QtWidgets.QWidget):
             ax.remove_cursor(index)
         if update:
             self.refresh_current()
-            self.sigCursorCountChanged.emit(self.n_cursors)
-            self.sigCurrentCursorChanged.emit(self.current_cursor)
+            self._emit_change(self.sigCursorCountChanged, self.n_cursors)
+            self._emit_change(self.sigCurrentCursorChanged, self.current_cursor)
 
     @QtCore.Slot()
     def remove_current_cursor(self) -> None:
@@ -4455,7 +4361,7 @@ class ImageSlicerArea(QtWidgets.QWidget):
         self.cursor_colors = [pg.mkColor(c) for c in colors]
         for ax in self._materialized_axes():
             ax.set_cursor_colors(self.cursor_colors)
-        self.sigCursorColorsChanged.emit()
+        self._emit_change(self.sigCursorColorsChanged)
 
     @link_slicer(color=True)
     @record_history

@@ -2939,15 +2939,15 @@ def test_figure_composer_operation_reports_uneditable_plot_slices_details(
 
     for plan, detail in (
         (
-            ({("bad", "key"): 0.0}, None, None, set()),
+            ({("bad", "key"): 0.0}, None, None),
             "Unsupported qsel selection keys: ('bad', 'key')",
         ),
         (
-            ({"beta": 0.0}, ["data.qsel(beta=0.0)"], None, {"beta"}),
+            ({"beta": 0.0}, ["data.qsel(beta=0.0)"], None),
             "Selection requires per-cursor expressions",
         ),
         (
-            (None, None, None, set()),
+            (None, None, None),
             "Selection did not produce qsel coordinates",
         ),
     ):
@@ -3041,7 +3041,7 @@ def test_plot_with_matplotlib_preserves_state_with_editable_selection_dim(
     win.close()
 
 
-def test_figure_composer_operation_uses_transposed_source_axis_order(qtbot) -> None:
+def test_figure_composer_operation_applies_view_order_to_source(qtbot) -> None:
     data = _TEST_DATA["2D"].copy()
     win = itool(data, execute=False)
     qtbot.addWidget(win)
@@ -3052,8 +3052,8 @@ def test_figure_composer_operation_uses_transposed_source_axis_order(qtbot) -> N
 
     operation = build_figure_composer_operation(main_image, source_name="data")
 
-    assert win.slicer_area._tool_source_parent_data().dims == ("eV", "alpha")
-    assert operation.transpose is True
+    assert win.slicer_area._tool_source_parent_data().dims == data.dims
+    assert operation.transpose is False
     assert operation.xlim == (0.0, 2.0)
     assert operation.ylim == (1.0, 3.0)
 
@@ -6533,43 +6533,31 @@ def test_child_tool_copy_code_streamlines_noop_source_steps(qtbot) -> None:
     win.close()
 
 
-def test_child_tool_copy_code_keeps_meaningful_parent_selection(qtbot) -> None:
-    win = itool(_TEST_DATA["3D"].copy(), execute=False)
+@pytest.mark.parametrize("swap", [False, True])
+def test_child_tool_copy_code_keeps_meaningful_parent_selection(qtbot, swap) -> None:
+    data = _TEST_DATA["3D"].astype(float)
+    win = itool(data, execute=False)
     qtbot.addWidget(win)
 
-    win.slicer_area.set_value(1, 3.0)
-    image = win.slicer_area.images[0]
-
-    child = dtool(
-        image.current_data.T,
-        data_name=image.get_selection_code(),
-        execute=False,
-    )
-    qtbot.addWidget(child)
-    source_spec = image.make_tool_source_spec(transpose=True)
-    input_provenance = compose_display_provenance(
-        None,
-        source_spec,
-        parent_data=win.slicer_area.data,
-    )
-    assert input_provenance is not None
-    child.set_script_inputs(
-        (
-            ScriptInput(
-                name="data",
-                data_role="source",
-                source_spec=source_spec.model_dump(mode="json"),
-                provenance_spec=input_provenance.model_dump(mode="json"),
-            ),
-        ),
-        primary_input="data",
-    )
+    win.slicer_area.set_index(2, 3)
+    if swap:
+        win.slicer_area.transpose_main_image()
+    win.slicer_area.main_image.open_in_dtool()
+    child = win.slicer_area._associated_tools_list[-1]
+    expected = data.isel(beta=3)
+    if not swap:
+        expected = expected.T
+    xr.testing.assert_identical(child.tool_data, expected)
+    xr.testing.assert_identical(_exec_data_fragment(data, child.data_name), expected)
 
     code = child.copy_code()
+    xr.testing.assert_identical(
+        _exec_generated_code(code, {"data": data})["result"], child.result
+    )
     assert "sort_coord_order" not in code
     assert ".isel()" not in code
     assert ".qsel(" in code
-    assert ".transpose(" in code
+    assert code.count(".transpose(") == int(not swap)
 
     child.close()
     win.close()
@@ -7099,6 +7087,9 @@ def test_itool_singleton_dimension(qtbot) -> None:
     assert win.array_slicer._obj.shape == (1, 5)
     np.testing.assert_array_equal(win.array_slicer.incs, (1.0, 1.0))
     xr.testing.assert_identical(win.slicer_area.data, data)
+    source, selected = win.slicer_area.main_image._tool_selection(squeeze=True)
+    xr.testing.assert_identical(selected, data.squeeze())
+    xr.testing.assert_identical(source.apply(data), selected)
 
     win.close()
 
@@ -7121,6 +7112,17 @@ def test_itool_squeezes_high_dim_input(qtbot) -> None:
     assert win.slicer_area.data.shape == (5, 5)
     assert win.slicer_area.data.dims == ("a", "c")
     np.testing.assert_array_equal(win.slicer_area.data.values, data.squeeze().values)
+
+    win.slicer_area.transpose_main_image()
+    expected = data.squeeze().T
+    image = win.slicer_area.main_image
+    xr.testing.assert_identical(image.make_tool_source_spec().apply(data), expected)
+    for code in (
+        image.get_selection_code(),
+        win.array_slicer.qsel_code(0, (0, 1)),
+        win.array_slicer.isel_code(0, (0, 1)),
+    ):
+        xr.testing.assert_identical(_exec_data_fragment(data, code), expected)
 
     win.close()
 
@@ -10877,7 +10879,9 @@ def test_view_crop_has_one_physical_selection_for_data_code_and_provenance(
     expected = data.isel(
         x=slice(2 if fractional else 1, 4),
         y=slice(1 if fractional else 0, 3),
-    ).transpose(*source.dims)
+    )
+    if transpose:
+        expected = expected.T
     xr.testing.assert_identical(image._current_data_cropped, expected)
     image.normalize_to_current_view()
     np.testing.assert_allclose(area.levels, (expected.min(), expected.max()))
@@ -14071,7 +14075,7 @@ def test_sortby_dialog_public_dim_order_and_coord_filters(qtbot) -> None:
         if (item := dialog.key_table.item(row, 0)) is not None
     ]
 
-    assert keys[:2] == ["y", "x"]
+    assert keys[:2] == list(data.dims)
     assert "temperature" in keys
     assert "sample_id" not in keys
     assert "mesh" not in keys
@@ -14464,7 +14468,7 @@ def test_interpolation_dialog_edge_validation_paths(qtbot, monkeypatch) -> None:
     win.close()
 
 
-def test_itool_full_data_child_updates_follow_transposed_view(qtbot) -> None:
+def test_itool_full_data_child_updates_keep_source_order(qtbot) -> None:
     data = _TEST_DATA["2D"].copy(deep=True)
     win = itool(data, execute=False)
     qtbot.addWidget(win)
@@ -14475,7 +14479,7 @@ def test_itool_full_data_child_updates_follow_transposed_view(qtbot) -> None:
     win.slicer_area.open_in_meshtool()
     qtbot.wait_until(lambda: len(win.slicer_area._associated_tools) == 1, timeout=5000)
     child = next(iter(win.slicer_area._associated_tools.values()))
-    xarray.testing.assert_identical(child.tool_data, win.slicer_area.data)
+    xarray.testing.assert_identical(child.tool_data, data)
 
     replaced = data.copy(deep=True)
     replaced.data = np.asarray(replaced.data) * 2
@@ -14485,7 +14489,7 @@ def test_itool_full_data_child_updates_follow_transposed_view(qtbot) -> None:
 
     qtbot.wait_until(lambda: child.source_state == "stale", timeout=5000)
     assert child._update_from_input_source() is True
-    xarray.testing.assert_identical(child.tool_data, win.slicer_area.data)
+    xarray.testing.assert_identical(child.tool_data, replaced)
 
     child.set_script_inputs(
         child.script_inputs,
@@ -14500,7 +14504,7 @@ def test_itool_full_data_child_updates_follow_transposed_view(qtbot) -> None:
         win.slicer_area.replace_source_data(replaced2)
 
     qtbot.wait_until(lambda: child.source_state == "fresh", timeout=5000)
-    xarray.testing.assert_identical(child.tool_data, win.slicer_area.data)
+    xarray.testing.assert_identical(child.tool_data, replaced2)
 
 
 def test_itool_coarsen(qtbot, accept_dialog) -> None:

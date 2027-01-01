@@ -814,7 +814,7 @@ def test_released_slice_note_reuses_scan_and_slice_variables(
 
 
 @pytest.mark.parametrize("visible", [False, True], ids=["hidden", "visible"])
-def test_released_slice_checkpoint_preserves_saved_axis_order(
+def test_released_slice_keeps_saved_axis_order_separate_from_checkpoint(
     manager_context, tmp_path, visible
 ) -> None:
     path = _released_workspace(tmp_path, "v3.29.1-slice")
@@ -830,10 +830,15 @@ def test_released_slice_checkpoint_preserves_saved_axis_order(
         assert (source.imagetool is not None) == visible
         key = graph.current_revision(source.uid)
         expected = graph.data(key).load()
-        assert expected.dims == ("x", "z", "y")
+        assert expected.dims == ("z", "x", "y")
+        if visible:
+            assert source.slicer_area.data.dims == ("x", "z", "y")
         manager._workspace_controller.saving._save_workspace_document(path)
         graph = _open(manager, path)
         xr.testing.assert_identical(graph.data(key), expected)
+        area = manager.get_imagetool(0).slicer_area
+        xr.testing.assert_identical(area.displayed_data, expected)
+        xr.testing.assert_identical(area.data, expected.transpose("x", "z", "y"))
 
 
 def test_released_slice_replacement_keeps_the_original_input(
@@ -1318,8 +1323,11 @@ def test_layout_on_a_released_selection(
         area = manager.get_imagetool(uid).slicer_area
         original = area.displayed_data.copy(deep=True)
         node.name = "cut"
+        revision = graph.current_revision(uid)
         area.transpose_main_image()
-        expected = original.rename("cut").T
+        expected = original.rename("cut")
+        assert graph.current_revision(uid) == revision
+        xr.testing.assert_identical(area.data, expected.T)
         xr.testing.assert_identical(area.displayed_data, expected)
         node._set_source_auto_update(automatic)
         manager._workspace_controller.saving._save_workspace_document(path)
@@ -1354,6 +1362,9 @@ def test_layout_on_a_released_selection(
         xr.testing.assert_identical(
             manager._child_node(uid).current_public_data(), expected + 3
         )
+        xr.testing.assert_identical(
+            manager.get_imagetool(uid).slicer_area.data, expected.T + 3
+        )
         assert graph.live_sources(uid) == (manager._node_for_target(0).uid,)
         assert graph.dependency_status(uid) == "current"
 
@@ -1381,28 +1392,30 @@ def test_layout_on_a_released_output(manager_context, tmp_path, case):
                         show=False,
                     )
                 else:
-                    # This gesture changes the editor's input dimensions too.
+                    # Swap the views of both the editor input and its result.
                     index = 0
-                    state = "stale"
                 target = manager.get_imagetool(index).slicer_area
                 manager.link_imagetools(index, uid)
             output_id = output.output_id
+            snapshot = output.snapshot_token
             target.transpose_main_image()
-            xr.testing.assert_identical(area.displayed_data, before.T)
+            xr.testing.assert_identical(area.data, before.T)
             target.undo()
-            xr.testing.assert_identical(area.displayed_data, before)
+            xr.testing.assert_identical(area.data, before)
             target.redo()
-            xr.testing.assert_identical(area.displayed_data, before.T)
+            xr.testing.assert_identical(area.data, before.T)
+            xr.testing.assert_identical(area.displayed_data, before)
+            assert output.snapshot_token == snapshot
             assert output.source_state == state
             assert graph.live_sources(uid) == (editor,)
             assert output.output_id == output_id
-            expected[uid] = before.T, state
+            expected[uid] = before, state
         manager._workspace_controller.saving._save_workspace_document(path)
         graph = _open(manager, path)
         for uid, (data, state) in expected.items():
-            xr.testing.assert_identical(
-                manager.get_imagetool(uid).slicer_area.displayed_data, data
-            )
+            area = manager.get_imagetool(uid).slicer_area
+            xr.testing.assert_identical(area.displayed_data, data)
+            xr.testing.assert_identical(area.data, data.T)
             assert graph.live_sources(uid) == (editor,)
             assert graph.source_state(uid) == state
 
@@ -1415,7 +1428,10 @@ def test_layout_on_a_released_output(manager_context, tmp_path, case):
                 assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
                 assert graph.has_recipe(uid)
                 xr.testing.assert_identical(
-                    manager._child_node(uid).current_public_data(), result.T
+                    manager._child_node(uid).current_public_data(), result
+                )
+                xr.testing.assert_identical(
+                    manager.get_imagetool(uid).slicer_area.data, result.T
                 )
 
 
@@ -1806,13 +1822,15 @@ def test_pending_selection_preserves_edits_after_access_change(
         area._set_chunks({str(original.dims[0]): 1})
         if memory:
             area.compute_act.trigger()
-        expected = original.rename("cut").T.assign_coords(temperature=20.0)
+        expected = original.rename("cut").assign_coords(temperature=20.0)
         xr.testing.assert_identical(area.displayed_data, expected)
+        xr.testing.assert_identical(area.data, expected.T)
         manager._workspace_controller.saving._save_workspace_document(path)
         graph = _open(manager, path)
         assert graph.is_stale(uid)
         assert manager._lineage_controller._refresh_source_chain_to_uid(uid)
         area = manager.get_imagetool(uid).slicer_area
         xr.testing.assert_identical(area.displayed_data, expected + 3)
+        xr.testing.assert_identical(area.data, expected.T + 3)
         assert area.data_chunked != memory
         assert graph.live_sources(uid) == (manager._node_for_target(0).uid,)

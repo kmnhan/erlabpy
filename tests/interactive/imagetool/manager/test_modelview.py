@@ -2171,7 +2171,8 @@ def test_imagetool_backing_changes_preserve_snapshot_references(
         if operation != "auto_chunk":
             area._auto_chunk()
         area.swap_axes(0, 1)
-        assert area.displayed_data.dims == ("eV", "alpha")
+        assert area.data.dims == ("eV", "alpha")
+        assert area.displayed_data.dims == test_data.dims
 
         figure_uid = manager.create_figure_from_targets((0,), show=False)
         assert figure_uid is not None

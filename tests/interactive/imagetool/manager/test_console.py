@@ -6163,7 +6163,7 @@ def test_edit_saved_console_expression_before_denoising(
     )
 
     def process(value):
-        return curve.apply(smooth.apply(denoise.apply(scan.fillna(value)).T))
+        return curve.apply(smooth.apply(denoise.apply(scan.fillna(value))))
 
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)

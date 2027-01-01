@@ -85,7 +85,8 @@ def test_recorded_file_history_after_replacing_file(
         initial = graph.source_revision(node.uid)
         backing = graph.revision(initial).backing
         assert backing is not None
-        node.slicer_area.transpose_act.trigger()
+        tools = ToolsNamespace(manager)
+        tools[0].replace(tools[0].transpose("y", "x"))
         transposed = graph.source_revision(node.uid)
         assert transposed != initial
         xr.testing.assert_identical(node.slicer_area.displayed_data, scan.transpose())
@@ -162,7 +163,8 @@ def test_reloaded_file_remains_in_history(
             loader.start()
         node = manager._node_for_target(0)
         original = manager._operations.graph.source_revision(node.uid)
-        node.slicer_area.transpose_act.trigger()
+        tools = ToolsNamespace(manager)
+        tools[0].replace(tools[0].transpose("y", "x"))
 
         updated_scan.to_netcdf(replacement, engine="h5netcdf")
         replacement.replace(path)
@@ -224,7 +226,7 @@ def test_reloaded_file_remains_in_history(
 def test_adopting_transposed_file_keeps_load_history(
     manager_context, tmp_path, test_data
 ) -> None:
-    from erlab._provenance import Application, FileLoad, FileVersion
+    from erlab._provenance import FileLoad, FileVersion
 
     scan = test_data.astype(float).rename("scan")
     path = tmp_path / "scan.h5"
@@ -244,15 +246,14 @@ def test_adopting_transposed_file_keeps_load_history(
         )
         tool.slicer_area.transpose_act.trigger()
         node = manager._node_for_target(manager.add_imagetool(tool, show=False))
-        xr.testing.assert_identical(node.slicer_area.displayed_data, scan.T)
+        assert node.slicer_area.data.dims == scan.T.dims
+        np.testing.assert_array_equal(node.slicer_area.data, scan.T)
+        xr.testing.assert_identical(node.slicer_area.displayed_data, scan)
         graph = manager._operations.graph
-        application = graph.revision(graph.source_revision(node.uid)).producer
-        assert isinstance(application, Application)
-        ((_, original),) = application.operands
+        original = graph.source_revision(node.uid)
         load = graph.revision(original).producer
         assert isinstance(load, FileLoad)
         assert load.source.path == str(path)
-        # The public history resolves the virtual load directly from the graph.
         spec = manager._provenance_revisions.copy_provenance(original)
         assert spec.file_load_source.replay_call == load.call
         manager._set_metadata_node(node)
@@ -263,7 +264,7 @@ def test_adopting_transposed_file_keeps_load_history(
         )
         editor = manager._provenance_edit_controller
         assert editor.can_edit_row(row)[0]
-        assert editor.can_revert_row(row)[0]
+        assert not editor.can_revert_row(row)[0]
 
 
 def test_reopened_interpolation_fork_shows_reloaded_grid_file(

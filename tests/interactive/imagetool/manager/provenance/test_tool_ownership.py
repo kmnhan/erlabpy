@@ -2993,7 +2993,7 @@ def test_transpose_reopened_linked_windows(linked_scans, tmp_path):
     first = manager.get_imagetool(uids[0]).slicer_area
     assert manager._node_for_target(uids[1]).imagetool is None
     first.swap_axes(0, 1)
-    _check_layout(manager, uids, scan.transpose())
+    _check_layout(manager, uids, scan, swapped=True)
     manager.get_imagetool(uids[2]).slicer_area.undo()
     _check_layout(manager, uids, scan)
     assert not manager.get_imagetool(uids[1]).isVisible()
@@ -3006,7 +3006,7 @@ def test_linked_layout_skips_unrelated_history(linked_scans):
     other.flush_history()
     second.undo()
     _check_layout(manager, [node.uid for node in nodes[:2]], scan)
-    _check_layout(manager, [nodes[2].uid], scan.transpose())
+    _check_layout(manager, [nodes[2].uid], scan, swapped=True)
     assert not other.redoable
 
 
@@ -3118,6 +3118,37 @@ def test_untracked_transpose_does_not_capture_the_whole_scan(manager_context, li
         assert not manager._operations.graph.entry_ids
 
 
+@pytest.mark.parametrize("nonuniform", [False, True], ids=["1d", "nonuniform"])
+def test_linked_spectra_swap_together(manager_context, nonuniform):
+    scan = xr.DataArray(np.arange(11.0), coords={"x": np.arange(11)})
+    if nonuniform:
+        scan = scan.expand_dims(y=5)
+    other = scan.assign_coords(x=scan.x**2) if nonuniform else scan
+    with manager_context() as manager:
+        for data in (scan, other):
+            manager.add_imagetool(itool(data, manager=False, execute=False), show=False)
+        manager.link_imagetools(0, 1)
+        first, second = (manager.get_imagetool(i).slicer_area for i in (0, 1))
+        before = first.array_slicer.physical_dims
+        observed = []
+
+        def capture():
+            observed.append(
+                (second.array_slicer.physical_dims, first.undoable, second.undoable)
+            )
+
+        first.sigDisplayedLayoutChanged.connect(capture)
+        first.transpose_main_image()
+        assert observed == [(before[::-1], True, True)]
+        second.undo()
+        assert (
+            first.array_slicer.physical_dims
+            == second.array_slicer.physical_dims
+            == before
+        )
+        assert not manager._operations.graph.entry_ids
+
+
 @pytest.fixture
 def linked_scans(manager_context, tmp_path):
     with manager_context() as manager:
@@ -3135,11 +3166,12 @@ def linked_scans(manager_context, tmp_path):
         yield manager, nodes, scan
 
 
-def _check_layout(manager, uids, expected):
+def _check_layout(manager, uids, expected, *, swapped=False):
     graph = manager._operations.graph
     for uid in uids:
         manager.get_imagetool(uid)
         area = manager._node_for_target(uid).slicer_area
+        xr.testing.assert_identical(area.data, expected.T if swapped else expected)
         xr.testing.assert_identical(area.displayed_data, expected)
         xr.testing.assert_identical(graph.data(graph.current_revision(uid)), expected)
 
@@ -3167,7 +3199,7 @@ def test_linked_layout_save_from_first_signal(
 
     def save(*_):
         if not observed:
-            observed.extend(node.slicer_area.displayed_data.copy() for node in nodes)
+            observed.extend(node.slicer_area.data.copy() for node in nodes)
             history.extend(node.slicer_area.redoable for node in nodes)
             workspace.save(native=False, on_finished=finished.append)
 
@@ -3186,11 +3218,11 @@ def test_linked_layout_save_from_first_signal(
             signal.disconnect(save)
     assert finished == [True]
     _wait_for_workspace_cleanup(qtbot, workspace)
-    _check_layout(manager, uids, expected)
+    _check_layout(manager, uids, scan, swapped=action != "undo")
     assert workspace.loading._load_workspace_file(
         saved, replace=True, associate=True, mark_dirty=False, select=False
     )
-    _check_layout(manager, uids, expected)
+    _check_layout(manager, uids, scan, swapped=action != "undo")
     for value in observed:
         xr.testing.assert_identical(value, expected)
     assert history == [action == "undo"] * len(nodes)
@@ -3232,7 +3264,7 @@ def test_nested_linked_transpose_keeps_both_commands(linked_scans, history):
     assert called
     _check_layout(manager, uids, scan)
     last.undo_act.trigger()
-    _check_layout(manager, uids, scan.transpose())
+    _check_layout(manager, uids, scan, swapped=True)
     assert first.redoable
     first.redo_act.trigger()
     _check_layout(manager, uids, scan)
@@ -3244,23 +3276,25 @@ def test_linked_transpose_rejects_the_last_window(linked_scans, monkeypatch, und
     first = nodes[0].slicer_area
     if undo:
         first.swap_axes(0, 1)
-        scan = scan.transpose()
     operations = manager._operations
     uids = [node.uid for node in nodes]
     previous = [operations.graph.current_revision(uid) for uid in uids]
-    original = operations._install_row
-    installed = []
     observed = []
+    installed = []
     for node in nodes:
-        node.slicer_area.sigSourceDataReplaced.connect(observed.append)
+        area = node.slicer_area
+        area.sigDisplayedLayoutChanged.connect(lambda: observed.append(True))
+        target = area if undo else area.array_slicer
+        method = "_apply_history_entry" if undo else "swap_axes"
+        original = getattr(target, method)
 
-    def reject(update, *args, **kwargs):
-        original(update, *args, **kwargs)
-        installed.append(update.entry_id)
-        if len(installed) == len(nodes):
-            raise ValueError("reject last window")
+        def reject(*args, original=original, uid=node.uid, **kwargs):
+            original(*args, **kwargs)
+            installed.append(uid)
+            if len(installed) == len(nodes):
+                raise ValueError("reject last window")
 
-    monkeypatch.setattr(operations, "_install_row", reject)
+        monkeypatch.setattr(target, method, reject)
     action = first.undo if undo else first.transpose_main_image
     with pytest.raises(ValueError, match="reject last window"):
         action()
@@ -3269,7 +3303,7 @@ def test_linked_transpose_rejects_the_last_window(linked_scans, monkeypatch, und
     assert all(node.slicer_area.undoable == undo for node in nodes)
     assert all(not node.slicer_area.redoable for node in nodes)
     assert previous == [operations.graph.current_revision(uid) for uid in uids]
-    _check_layout(manager, uids, scan)
+    _check_layout(manager, uids, scan, swapped=undo)
 
 
 @pytest.mark.parametrize("action", ["rename", "transpose", "twice"])
@@ -3300,17 +3334,14 @@ def test_layout_from_reload_observer(manager_context, tmp_path, action):
         finally:
             area.sigSourceDataReplaced.disconnect(edit)
         assert called
-        expected = {
-            "rename": updated.rename("edited"),
-            "transpose": updated.transpose(),
-            "twice": updated,
-        }[action]
-        _check_layout(manager, [node.uid], expected)
+        expected = updated.rename("edited") if action == "rename" else updated
+        swapped = action == "transpose"
+        _check_layout(manager, [node.uid], expected, swapped=swapped)
         if action != "rename":
             area.undo_act.trigger()
-            _check_layout(manager, [node.uid], expected.transpose())
+            _check_layout(manager, [node.uid], expected, swapped=not swapped)
             area.redo_act.trigger()
-            _check_layout(manager, [node.uid], expected)
+            _check_layout(manager, [node.uid], expected, swapped=swapped)
 
 
 @pytest.mark.parametrize("save", ["new", "clean", "dirty"])
@@ -6790,10 +6821,16 @@ def test_auto_chunk_signals_see_the_filtered_image(manager_context, tmp_path):
         def capture(*_):
             observed.append(area.data.copy(deep=True))
 
-        area.sigCursorCountChanged.connect(capture)
-        area.sigCurrentCursorChanged.connect(capture)
-        area.sigBinChanged.connect(capture)
-        area.sigDataBackingChanged.connect(capture)
+        for signal in (
+            area.sigCursorCountChanged,
+            area.sigCurrentCursorChanged,
+            area.sigCursorColorsChanged,
+            area.sigBinChanged,
+            area.sigTwinChanged,
+            area.sigDataBackingChanged,
+            area.sigIndexChanged,
+        ):
+            signal.connect(capture)
         area._auto_chunk()
         assert area.data_chunked
         assert observed
@@ -6856,24 +6893,26 @@ def test_linked_auto_update_retains_undo(manager_context, tmp_path, qtbot, undo_
         manager._flush_idle_work(force=True)
         qtbot.wait_until(lambda: child.source_state == "fresh")
         for node in source, child:
-            assert node.slicer_area.displayed_data.dims == scan.T.dims
+            assert node.slicer_area.data.dims == scan.T.dims
         (child if undo_child else source).slicer_area.undo()
         for node in source, child:
-            assert node.slicer_area.displayed_data.dims == scan.dims
+            assert node.slicer_area.data.dims == scan.dims
         source.slicer_area.redo()
         for node in source, child:
-            assert node.slicer_area.displayed_data.dims == scan.T.dims
+            assert node.slicer_area.data.dims == scan.T.dims
 
 
-def test_layout_undo_cancels_public_order_change(manager_context, tmp_path):
+def test_layout_and_undo_keep_dependents_fresh(manager_context, tmp_path):
     with manager_context() as manager:
         index, scan, _ = _open_fit_scan(manager, tmp_path)
         source = manager._node_for_target(index)
         uid = _renamed_child(manager, source.uid)
         graph = manager._operations.graph
-        for _ in range(100):
+        revision = graph.current_revision(source.uid)
+        for _ in range(3):
             source.slicer_area.transpose_main_image()
-            assert graph.is_stale(uid)
+            assert graph.current_revision(source.uid) == revision
+            assert not graph.is_stale(uid)
             source.slicer_area.undo()
             assert not graph.is_stale(uid)
         xr.testing.assert_identical(source.slicer_area.displayed_data, scan)

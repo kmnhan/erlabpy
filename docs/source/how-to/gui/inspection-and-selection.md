@@ -29,6 +29,10 @@ proportions. If the coordinates are not compatible, select only comparable windo
 inspect them independently. Use {guilabel}`Unlink` or {kbd}`Ctrl+Shift+L` when later
 changes must remain independent.
 
+Swapping axes in ImageTool changes the view. The array keeps its dimension order,
+and calculations that use the whole array stay up to date. To change the order
+in a calculation, use {meth}`xarray.DataArray.transpose`.
+
 (how-to-gui-extract-polygon-path)=
 
 ## Extracting data along a polygonal path

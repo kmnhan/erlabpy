@@ -188,7 +188,7 @@ def test_watched_integer_image_agrees_with_the_notebook(
         if route == "transpose":
             area.transpose_main_image()
         if route.startswith("transpose"):
-            expected = expected.T
+            _assert_image(area.data, expected.T)
         if route == "filter":
             area.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
             expected = expected - expected.min("x")
@@ -650,7 +650,8 @@ def test_reload_transposed_scan_reads_each_chunk_once_per_origin(
         assert manager._operations.update(tools[2].uid, reload=True)
         assert tools[0].data.chunks is tools[1].data.chunks is None
         _assert_image(tools[0].data, updated)
-        _assert_image(tools[1].data, updated.T)
+        _assert_image(tools[1].data, updated)
+        _assert_image(tools[1].tool.slicer_area.data, updated.T)
         _assert_image(tools[2].data, updated * 2)
         # The five columns load in chunks of two, two and one.
         assert len(reads) == (3 if shared else 6)
@@ -730,10 +731,12 @@ def test_viewer_accepts_the_graph_image_without_preparing_it_again(
         assert manager._operations.update(tools[1].uid)
         manager.get_imagetool(1).slicer_area.transpose_main_image()
         duplicate = manager.duplicate_imagetool(1)
-        expected = (frame > 3).astype(float).T
+        expected = (frame > 3).astype(float)
         _assert_image(tools[duplicate].data, expected)
+        _assert_image(tools[duplicate].tool.slicer_area.data, expected.T)
         _reopen(manager, tmp_path / "accepted.itws")
         _assert_image(tools[1].data, expected)
+        _assert_image(tools[1].tool.slicer_area.data, expected.T)
         assert received == [np.dtype("int16")] * 3
 
 
@@ -1119,6 +1122,37 @@ def test_console_image_options_survive_duplicate_and_reopen(
         check(copy)
 
 
+def test_console_filter_keeps_the_view_when_updating(manager_context, monkeypatch):
+    with manager_context() as manager:
+        scan = _scan()
+        itool(scan, manager=True, execute=False)
+        tools = ToolsNamespace(manager)
+        tools.itool(tools[0] * 2)
+        donor = tools[1].tool.slicer_area
+        donor.transpose_main_image()
+        donor.apply_filter_operation(NormalizeOperation(dims=("x",), mode="min"))
+        installed = []
+        install = type(donor)._apply_filter_result
+
+        def count(area, *args, **kwargs):
+            installed.append(area)
+            return install(area, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(donor), "_apply_filter_result", count)
+            tools.itool(tools[0] + 1, state=donor.state)
+        area = tools[2].tool.slicer_area
+        assert installed == [area]
+        _assert_image(area.data, (scan - scan.min("x")).T)
+
+        incoming = _scan(11) ** 2
+        manager._data_replace([incoming], [0])
+        assert manager._operations.update(tools[2].uid)
+        expected = incoming - incoming.min("x")
+        _assert_image(tools[2].data, expected)
+        _assert_image(area.data, expected.T)
+
+
 def _duplicate_with_two_views(manager, *, transpose=True, copy_first=False):
     tools = ToolsNamespace(manager)
     tools.itool(tools[0] * 2, manager=True, execute=False)
@@ -1159,8 +1193,9 @@ def test_update_keeps_the_duplicates_own_display(manager_context, qtbot, mode):
             qtbot.wait_until(lambda: not graph.is_stale(uid))
         filtered = (scan - scan.min("x")) * 2
         _assert_image(tools[1].data, filtered)
-        _assert_image(tools[2].data, scan.T * 2)
-        _assert_image(tools[3].data, scan.T * 2 - filtered)
+        _assert_image(tools[2].data, scan * 2)
+        _assert_image(tools[2].tool.slicer_area.data, scan.T * 2)
+        _assert_image(tools[3].data, scan * 2 - filtered)
         assert not any(graph.is_stale(tools[i].uid) for i in (1, 2, 3))
 
 
@@ -1184,7 +1219,8 @@ def test_reload_duplicate_views_after_reopen(
             revised.replace(inputs[0])
             accept_dialog(manager.reload_action.trigger)
             _assert_image(tools[1].data, (scan - scan.min("x")) * 2)
-            _assert_image(tools[2].data, scan.T * 2)
+            _assert_image(tools[2].data, scan * 2)
+            _assert_image(tools[2].tool.slicer_area.data, scan.T * 2)
 
 
 @pytest.mark.parametrize("copy_first", [False, True])
@@ -1533,7 +1569,9 @@ def test_filter_with_new_axes_after_paste(
             area.transpose_main_image()
         tools.itool(tools[0] + 2, manager=True, execute=False)
         _paste(manager, 1, _copy_step(manager, 2))
-        _assert_image(tools[1].data, ((scan - scan.min("x")) * 2 + 2).T)
+        expected = (scan - scan.min("x")) * 2 + 2
+        _assert_image(tools[1].data, expected)
+        _assert_image(area.data, expected.T)
         graph = manager._operations.graph
         uid = target.uid
         auto = mode in ("auto", "watch")

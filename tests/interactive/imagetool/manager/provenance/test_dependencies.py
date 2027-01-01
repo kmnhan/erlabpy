@@ -3642,6 +3642,7 @@ def test_replacing_a_script_result_only_changes_the_displayed_scan(
         node = manager._node_for_target(index)
         if transpose:
             node.slicer_area.transpose_main_image()
+        view_dims = scan.T.dims if transpose else scan.dims
         node._set_source_auto_update(True)
         manual = scan + 10
         manager._data_replace([manual], [index])
@@ -3649,7 +3650,7 @@ def test_replacing_a_script_result_only_changes_the_displayed_scan(
 
         # Further view changes must still use the original program on Update.
         node.slicer_area.transpose_main_image()
-        assert len(manager._operations.graph.frame_input(node.uid)[1]) <= 1
+        assert not manager._operations.graph.frame_input(node.uid)[1]
         node.slicer_area.transpose_main_image()
 
         for reopen in (False, True):
@@ -3657,9 +3658,8 @@ def test_replacing_a_script_result_only_changes_the_displayed_scan(
                 node = _reopen_history(manager, index, tmp_path / "manual.itws")
                 manager._flush_idle_work(force=True)
             graph = manager._operations.graph
-            xr.testing.assert_identical(
-                node.current_public_data(), manual.T if transpose else manual
-            )
+            xr.testing.assert_identical(node.current_public_data(), manual)
+            assert node.slicer_area.data.dims == view_dims
             assert not list(graph.recorded_inputs(node.uid))
             assert tuple(graph.update_inputs(node.uid)) == (
                 ("data_0", Follow(manager._node_for_target(0).uid)),
@@ -3669,9 +3669,8 @@ def test_replacing_a_script_result_only_changes_the_displayed_scan(
         manager._data_replace([scan + 3], [0])
         manager._flush_idle_work(force=True)
         expected = (scan + 3) * 2
-        xr.testing.assert_identical(
-            node.current_public_data(), expected.T if transpose else expected
-        )
+        xr.testing.assert_identical(node.current_public_data(), expected)
+        assert node.slicer_area.data.dims == view_dims
 
 
 def test_hidden_programs_follow_the_full_chain_before_first_use(
@@ -4469,18 +4468,19 @@ def test_grouped_reload_respects_the_source_destination(
             assert graph.current_revision(source.uid) != source_before
             assert graph.current_revision(result.uid) != result_before
             xr.testing.assert_identical(
-                result.current_source_data(), updated.T.interp_like(grid)
+                result.current_source_data(), updated.interp_like(grid)
             )
         else:
             assert graph.current_revision(source.uid) == source_before
             assert graph.current_revision(result.uid) == result_before
             assert source.uid in graph.followed_entries(result.uid)
+            xr.testing.assert_identical(source.slicer_area.data, scan.T)
             xr.testing.assert_identical(
-                result.current_source_data(), scan.T.interp_like(grid)
+                result.current_source_data(), scan.interp_like(grid)
             )
             if choice == "new":
                 fork = manager._node_for_target(3)
-                xr.testing.assert_identical(fork.current_source_data(), updated.T)
+                xr.testing.assert_identical(fork.current_source_data(), updated)
                 assert fork.uid not in graph.followed_entries(result.uid)
 
 
@@ -5186,7 +5186,7 @@ def test_reset_display_restores_selection_and_figure(
         operation = NormalizeOperation(dims=("x",), mode="min")
         if edit == "transpose":
             area.transpose_main_image()
-            scan = scan.T
+            xr.testing.assert_identical(area.data, scan.T)
         elif edit == "replace_filtered":
             area.apply_filter_operation(operation, emit_edited=True)
             scan = scan * 2
@@ -8260,7 +8260,12 @@ def test_manager_output_refresh_updates_stale_parent_source(
         xr.testing.assert_identical(fetch(output_uid), initial_output)
         output_tool.slicer_area.transpose_main_image()
         assert output_node.source_state == "stale"
-        xr.testing.assert_identical(fetch(output_uid), initial_output.T)
+
+        def check_output(expected):
+            xr.testing.assert_identical(fetch(output_uid), expected)
+            xr.testing.assert_identical(output_tool.slicer_area.data, expected.T)
+
+        check_output(initial_output)
 
         assert (
             manager._lineage_controller._refresh_source_chain_to_uid(output_uid) is True
@@ -8268,9 +8273,9 @@ def test_manager_output_refresh_updates_stale_parent_source(
         assert child.update_calls == 1
         assert child.source_state == "fresh"
         assert output_node.source_state == "fresh"
-        xr.testing.assert_identical(fetch(output_uid), (updated + 10.0).T)
+        check_output(updated + 10.0)
         assert child.open_output() is output_tool
-        xr.testing.assert_identical(fetch(output_uid), (updated + 10.0).T)
+        check_output(updated + 10.0)
 
         def change_editor():
             child._notify_data_changed()
@@ -8282,7 +8287,7 @@ def test_manager_output_refresh_updates_stale_parent_source(
         assert child.open_output() is None
         assert len(errors) == 1
         assert output_node.source_state == "stale"
-        xr.testing.assert_identical(fetch(output_uid), (updated + 10.0).T)
+        check_output(updated + 10.0)
 
         def edit_during_prompt():
             manager._operations.submit(
@@ -13008,7 +13013,9 @@ def test_duplicate_slice_keeps_its_own_parent_after_layout(
             assert manager._operations.update(uid)
         expected = before.assign_coords(hv=35.0)
         xr.testing.assert_identical(child.current_source_data(), expected)
-        xr.testing.assert_identical(original.current_source_data(), before.T)
+        xr.testing.assert_identical(original.current_source_data(), before)
+        assert child.slicer_area.data.dims == expected.dims
+        assert original.slicer_area.data.dims == before.T.dims
         assert graph.followed_entries(uid) == {duplicate.uid}
         assert uid in graph.followers(duplicate.uid)
         assert uid not in graph.followers(parent.uid)
@@ -13234,11 +13241,13 @@ def test_new_axes_reset_gui_order_and_keep_filter(
             incoming = incoming * 2
         expected = incoming - incoming.min("x")
         xr.testing.assert_identical(area.displayed_data, expected)
+        assert area.data.dims == expected.dims
         area.transpose_main_image()
         dims = expected.dims
-        xr.testing.assert_identical(
-            area.displayed_data, expected.transpose(dims[1], dims[0], *dims[2:])
-        )
+        xr.testing.assert_identical(area.displayed_data, expected)
+        view = expected.transpose(dims[1], dims[0], *dims[2:])
+        assert area.data.dims == view.dims
+        np.testing.assert_array_equal(area.data, view)
 
 
 def test_external_selection_declared_before_first_read(manager_context, monkeypatch):

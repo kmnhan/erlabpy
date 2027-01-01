@@ -75,6 +75,7 @@ from erlab._provenance._operations import (
     SymmetrizeNfoldOperation,
     SymmetrizeOperation,
     ThinOperation,
+    TransposeOperation,
     UniformInterpolationOperation,
 )
 from erlab._provenance._records import DisplayFilter
@@ -4599,16 +4600,18 @@ def test_bound_replacement_keeps_legacy_layout(
     child.name = "cut"
     child.slicer_area.transpose_act.trigger()
     _managed_interpolation_dialog(qtbot, child, target, "replace").accept()
-    expected = original.T.rename("cut").interp_like(grid)
+    expected = original.rename("cut").interp_like(grid)
     xr.testing.assert_identical(child.current_source_data(), expected)
+    assert child.slicer_area.array_slicer.physical_dims == ("y", "x")
     _assert_transform_copy(manager, child, "interpolated", expected, monkeypatch)
     graph = manager._operations.graph
     assert graph.followed_entries(uid) == {source.uid, target.uid}
     changed = (original + 2).rename(original.name)
     source.slicer_area.replace_source_data(changed)
     assert manager._operations.update(uid)
+    assert child.slicer_area.array_slicer.physical_dims == ("y", "x")
     xr.testing.assert_identical(
-        child.current_source_data(), changed.T.rename("cut").interp_like(grid)
+        child.current_source_data(), changed.rename("cut").interp_like(grid)
     )
 
 
@@ -5600,7 +5603,6 @@ def test_dask_menu_applies_to_raw_input_before_filter(
             parent.slicer_area.replace_source_data(updated, auto_compute=False)
             assert graph.is_stale(node.uid)
         else:
-            # The recorded transpose of this array has no live source.
             assert not graph.followed_entries(node.uid)
             assert not graph.is_stale(node.uid)
 
@@ -5639,7 +5641,7 @@ def test_dask_menu_applies_to_raw_input_before_filter(
             )
             assert source != graph.current_revision(node.uid)
             assert area.has_active_filter
-            raw = raw.transpose()
+            assert area.array_slicer.physical_dims == ("y", "x")
             for actual in (node.data_for_role("source"), graph.data(source)):
                 assert actual.chunks == raw.chunks
                 xr.testing.assert_identical(actual, raw)
@@ -7637,6 +7639,16 @@ def test_workspace_replays_recorded_operations_and_file_versions(
         xr.testing.assert_identical(result.data_for_role("source"), expected)
 
 
+def _transpose_result(manager, uid):
+    manager._operations.submit(
+        TransposeOperation(),
+        {"data": Follow(uid)},
+        placement="replace",
+        destination=uid,
+        output_name="transposed",
+    )
+
+
 def test_remove_transpose_restores_the_file_revision(
     qtbot, manager_context, monkeypatch, tmp_path
 ):
@@ -7659,7 +7671,7 @@ def test_remove_transpose_restores_the_file_revision(
         node = manager._node_for_target(0)
         graph = manager._operations.graph
         original = graph.source_revision(node.uid)
-        node.slicer_area.transpose_act.trigger()
+        _transpose_result(manager, node.uid)
         xr.testing.assert_identical(node.slicer_area.displayed_data, scan.transpose())
 
         manager._set_metadata_node(node)
@@ -7719,7 +7731,7 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(
     assert graph.followed_entries(copied_uid) == {duplicate.uid, target.uid}
     assert graph.is_stale(copied_uid)
     xr.testing.assert_identical(
-        result.data_for_role("displayed"), raw.interp_like(grid).transpose()
+        result.data_for_role("displayed"), raw.interp_like(grid)
     )
 
     if reopen:
@@ -7733,7 +7745,7 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(
         manager.remove_imagetool(spare)
         xr.testing.assert_identical(
             ToolsNamespace(manager).checkpoint(graph.current_revision(copied_uid)),
-            raw.interp_like(grid).transpose(),
+            raw.interp_like(grid),
         )
 
     updated = (raw + 10).rename(raw.name)
@@ -7742,13 +7754,15 @@ def test_duplicate_interpolation_branch_keeps_its_inputs(
     qtbot.waitUntil(lambda: not graph.is_stale(copied_uid))
     xr.testing.assert_identical(
         result.data_for_role("displayed"),
-        updated.interp_like(grid, method="nearest").transpose(),
+        updated.interp_like(grid, method="nearest"),
     )
+    area = manager.get_imagetool(copied_uid).slicer_area
+    assert area.array_slicer.physical_dims == ("y", "x")
     if not reopen:
         assert graph.is_stale(uid)
         xr.testing.assert_identical(
             manager._node_for_target(uid).data_for_role("displayed"),
-            raw.interp_like(grid).transpose(),
+            raw.interp_like(grid),
         )
 
 
@@ -7928,7 +7942,7 @@ def test_failed_history_edit_restores_the_display_and_releases_new_steps(
     result = manager._child_node(uid)
     graph = manager._operations.graph
     selected = graph.source_revision(uid)
-    result.slicer_area.transpose_act.trigger()
+    _transpose_result(manager, uid)
     shown = graph.current_revision(uid)
     expected = result.slicer_area.displayed_data.copy(deep=True)
     store = manager._provenance_revisions
@@ -8164,13 +8178,13 @@ def test_edit_reopened_display_filter_from_recorded_history(
         name="scan",
     )
     raw = scan.thin(y=2)
-    source = raw.T if transpose else raw
-    displayed = accepted.apply(raw).transpose(*source.dims)
-    edited = replacement.apply(raw).transpose(*source.dims)
+    view_dims = raw.dims[::-1] if transpose else raw.dims
+    displayed = accepted.apply(raw)
+    edited = replacement.apply(raw)
     if transpose and isinstance(accepted, GaussianFilterOperation):
         # Changing the axis order changes the rounding of both float32 filters.
-        assert not accepted.apply(source).identical(displayed)
-        assert not replacement.apply(source).identical(edited)
+        assert not accepted.apply(raw.T).T.identical(displayed)
+        assert not replacement.apply(raw.T).T.identical(edited)
     with manager_context() as manager:
         manager.add_imagetool(itool(scan, manager=False, execute=False), show=False)
         thin = ThinDialog(manager.get_imagetool(0).slicer_area)
@@ -8218,7 +8232,8 @@ def test_edit_reopened_display_filter_from_recorded_history(
             if not materialize:
                 dialog.preview_button.click()
                 xr.testing.assert_identical(
-                    dialog.slicer_area.main_image.current_data, edited
+                    dialog.slicer_area.main_image.current_data,
+                    edited.transpose(*view_dims),
                 )
             assert graph.current_revision(node.uid) == shown
 
@@ -8226,6 +8241,7 @@ def test_edit_reopened_display_filter_from_recorded_history(
         assert graph.source_revision(node.uid) == source_id
         assert graph.display_filter(node.uid).operation == replacement
         area = node.slicer_area
+        assert area.array_slicer.physical_dims == view_dims
         xr.testing.assert_identical(area.displayed_data, edited)
         area.undo_act.trigger()
         xr.testing.assert_identical(area.displayed_data, displayed)
@@ -8233,7 +8249,7 @@ def test_edit_reopened_display_filter_from_recorded_history(
         xr.testing.assert_identical(area.displayed_data, edited)
         area.apply_filter_operation(None)
         assert graph.current_revision(node.uid) == source_id
-        xr.testing.assert_identical(area.displayed_data, source)
+        xr.testing.assert_identical(area.displayed_data, raw)
 
 
 def test_filtered_interpolation_refresh_clear_and_copy(
@@ -8314,25 +8330,25 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     area = result.slicer_area
     filtered = GaussianFilterOperation(sigma={"x": 1.0, "y": 1.5})
     area.apply_filter_operation(filtered)
-    expected = area.displayed_data.transpose().copy(deep=True)
     original = result.data_for_role("source")
-    assert not expected.identical(filtered.apply(original.transpose()))
-
-    area.transpose_act.trigger()
-    xr.testing.assert_identical(area.displayed_data, expected)
+    expected = filtered.apply(original)
+    assert not expected.identical(filtered.apply(original.T).T)
     graph = manager._operations.graph
+    revision = graph.current_revision(result.uid)
+    area.transpose_act.trigger()
+    assert area.array_slicer.physical_dims == ("y", "x")
+    assert graph.current_revision(result.uid) == revision
+    xr.testing.assert_identical(area.displayed_data, expected)
     area.undo_act.trigger()
     if redo:
         area.redo_act.trigger()
-    else:
-        expected = expected.transpose()
+    view_dims = ("y", "x") if redo else ("x", "y")
+    assert area.array_slicer.physical_dims == view_dims
+    assert graph.current_revision(result.uid) == revision
     xr.testing.assert_identical(area.displayed_data, expected)
-    xr.testing.assert_identical(
-        graph.data(graph.current_revision(result.uid)), expected
-    )
+    xr.testing.assert_identical(graph.data(revision), expected)
     assert graph.has_recipe(result.uid)
 
-    revision = graph.current_revision(result.uid)
     zoomed = area.state
     zoomed["manual_limits"] = {"x": [2.0, 5.0]}
     area.state = zoomed
@@ -8362,6 +8378,7 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
     reopened = itool(saved_data, manager=False, execute=False)
     qtbot.addWidget(reopened)
     reopened.slicer_area.state = state
+    assert reopened.slicer_area.array_slicer.physical_dims == view_dims
     xr.testing.assert_identical(reopened.slicer_area.displayed_data, expected)
     xr.testing.assert_identical(
         _PendingWorkspacePayloads._restored_imagetool_source_data(
@@ -8382,20 +8399,15 @@ def test_transpose_preserves_the_calculation_order_of_an_accepted_filter(
         manager.metadata_provenance_page.update_button.click()
     qtbot.waitUntil(lambda: not graph.is_stale(result.uid))
     refreshed = changed.interp_like(grid)
-    xr.testing.assert_identical(
-        area.displayed_data, filtered.apply(refreshed).transpose(*expected.dims)
-    )
+    assert area.array_slicer.physical_dims == view_dims
+    xr.testing.assert_identical(area.displayed_data, filtered.apply(refreshed))
     edited = GaussianFilterOperation(sigma={"x": 2.0, "y": 1.5})
     saved_source = graph.source_revision(result.uid)
     graph.edit_application(result.uid, graph.filtered_checkpoint_id(result.uid), edited)
     assert graph.source_revision(result.uid) == saved_source
-    xr.testing.assert_identical(
-        area.displayed_data, edited.apply(refreshed).transpose(*expected.dims)
-    )
+    xr.testing.assert_identical(area.displayed_data, edited.apply(refreshed))
     area.apply_filter_operation(None)
-    xr.testing.assert_identical(
-        area.displayed_data, refreshed.transpose(*expected.dims)
-    )
+    xr.testing.assert_identical(area.displayed_data, refreshed)
 
 
 @pytest.mark.parametrize("edit", ["rename", "assign", "transpose"])
@@ -8428,6 +8440,8 @@ def test_authored_edit_of_filtered_stale_interpolation(
     monkeypatch.setattr(erlab.interactive.utils, "copy_to_clipboard", copied.append)
 
     def check_display(expected):
+        if edit == "transpose":
+            assert area.array_slicer.physical_dims == ("y", "x")
         xr.testing.assert_identical(area.displayed_data, expected)
         manager._set_metadata_node(child)
         manager._copy_full_derivation_code()
@@ -8441,7 +8455,7 @@ def test_authored_edit_of_filtered_stale_interpolation(
         if edit == "rename":
             return original.rename("calibrated")
         if edit == "transpose":
-            return original.transpose()
+            return original
         edited = original - original.min("x")
         edited[0, 0] = 1234.0
         return edited
@@ -8462,9 +8476,13 @@ def test_authored_edit_of_filtered_stale_interpolation(
         assert graph.is_stale(child.uid)
         assert graph.entry(child.uid).auto
         current = graph.source_revision(child.uid)
-        assert graph.revision(current).producer.revisions_by_slot() == {
-            "data": previous_display if edit == "assign" else previous_source
-        }
+        if edit == "transpose":
+            assert current == previous_source
+            assert graph.current_revision(child.uid) == previous_display
+        else:
+            assert graph.revision(current).producer.revisions_by_slot() == {
+                "data": previous_display if edit == "assign" else previous_source
+            }
         expected = expected_source(raw)
         if edit != "assign":
             assert area.has_active_filter
@@ -8532,11 +8550,10 @@ def test_edit_recorded_interpolation_after_transpose(
     editor = manager._provenance_edit_controller
     for method in ("nearest", "linear"):
         previous = graph.source_revision(uid)
-        interpolation = graph.revision(previous).producer.operands[0][1]
         row = next(
             row
             for row in child.derivation_display_rows
-            if row.application_id == interpolation
+            if row.application_id == previous
         )
         assert editor.can_edit_row(row) == (True, "")
 
@@ -8549,16 +8566,18 @@ def test_edit_recorded_interpolation_after_transpose(
         assert graph.source_revision(uid) != previous
         assert graph.entry(uid).auto
         assert graph.followed_entries(uid) == {source.uid, target.uid}
+        assert child.slicer_area.array_slicer.physical_dims == ("y", "x")
         xr.testing.assert_identical(
             child.slicer_area.displayed_data,
-            raw.interp_like(grid, method=method).transpose(),
+            raw.interp_like(grid, method=method),
         )
         raw = (3 * raw).rename(raw.name)
         manager.get_imagetool(source.uid).slicer_area.replace_source_data(raw)
         qtbot.wait_until(lambda: not graph.is_stale(uid))
+        assert child.slicer_area.array_slicer.physical_dims == ("y", "x")
         xr.testing.assert_identical(
             child.slicer_area.displayed_data,
-            raw.interp_like(grid, method=method).transpose(),
+            raw.interp_like(grid, method=method),
         )
 
 
@@ -8620,8 +8639,9 @@ def test_remove_transpose_preserves_the_interpolation(
     graph = manager._operations.graph
     interpolated = graph.source_revision(uid)
     graph.set_auto(uid, enabled=True)
-    child.slicer_area.transpose_act.trigger()
+    _transpose_result(manager, uid)
     transposed = graph.source_revision(uid)
+    assert graph.revision(transposed).producer.operation == TransposeOperation()
     manager._set_metadata_node(child)
     selected = transposed if action == "delete" else interpolated
     row = next(

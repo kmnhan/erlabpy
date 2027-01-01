@@ -246,7 +246,7 @@ class _PlotOperationBuilder:
             axis in self.array_slicer._nonuniform_axes for axis in non_display_axes
         )
         try:
-            qsel_kwargs, selection_exprs, variable_dim, selected_dims = (
+            qsel_kwargs, selection_exprs, variable_dim = (
                 self.multicursor_selection_plan(
                     data_name=source_name,
                     non_display_axes=non_display_axes,
@@ -260,12 +260,11 @@ class _PlotOperationBuilder:
             qsel_kwargs = None
             selection_exprs = [""]
             variable_dim = None
-            selected_dims = {self.selection_dim_name(axis) for axis in non_display_axes}
             selection_count = self.slicer_area.n_cursors
 
+        source_dims = self.slicer_area.displayed_data.dims
         if qsel_kwargs is not None:
             # Omit slicer-only dimensions, such as the synthetic 1D stack_dim.
-            public_dims = set(self.slicer_area.displayed_data.dims)
             slicer_dims = {
                 self.selection_dim_name(axis)
                 for axis in range(self.slicer_area.data.ndim)
@@ -276,7 +275,7 @@ class _PlotOperationBuilder:
                 if (
                     (dim := key.removesuffix("_width") if isinstance(key, str) else key)
                     not in slicer_dims
-                    or dim in public_dims
+                    or dim in source_dims
                 )
             }
 
@@ -313,15 +312,11 @@ class _PlotOperationBuilder:
             if selection_exprs is not None
             else ()
         )
-        dim_order_plot = [
-            self.selection_dim_name(axis)
-            for axis in range(self.slicer_area.data.ndim)
-            if self.selection_dim_name(axis) in self.slicer_area.displayed_data.dims
-        ]
-        for key in selected_dims:
-            if key in dim_order_plot:
-                dim_order_plot.remove(key)
-        dim_order_plot.reverse()
+        # Matplotlib takes x from the last surviving source dimension.
+        display_dims = {
+            self.selection_dim_name(axis) for axis in self.source.display_axis
+        }
+        dim_order_plot = [dim for dim in reversed(source_dims) if dim in display_dims]
 
         if self.source.is_image:
             if self.should_use_plot_array(qsel_kwargs):
@@ -445,14 +440,13 @@ class _PlotOperationBuilder:
         dict[Hashable, float | list[float]] | None,
         list[str] | None,
         Hashable | None,
-        set[Hashable],
     ]:
         if has_nonuniform_non_display_axes:
             with contextlib.suppress(ValueError):
                 qsel_kwargs, variable_dim = (
                     self.public_nonuniform_qsel_kwargs_multicursor(non_display_axes)
                 )
-                return qsel_kwargs, None, variable_dim, set(qsel_kwargs)
+                return qsel_kwargs, None, variable_dim
             varying: list[Hashable] = []
             for axis in non_display_axes:
                 dim_name = self.selection_dim_name(axis)
@@ -476,14 +470,9 @@ class _PlotOperationBuilder:
             ]
             if variable_dim is None:
                 expressions = expressions[:1]
-            return (
-                None,
-                expressions,
-                variable_dim,
-                {self.selection_dim_name(axis) for axis in non_display_axes},
-            )
+            return None, expressions, variable_dim
         qsel_kwargs, variable_dim = self.uniform_qsel_kwargs_multicursor()
-        return qsel_kwargs, None, variable_dim, set(qsel_kwargs)
+        return qsel_kwargs, None, variable_dim
 
     def selection_dim_name(self, axis: int) -> Hashable:
         return self.array_slicer.physical_dims[axis]
