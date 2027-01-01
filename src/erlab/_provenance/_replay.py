@@ -2051,36 +2051,80 @@ def _receiver_root_name(node: ast.AST) -> str | None:
 def _updated_inputs(
     statements: Iterable[ast.stmt], inputs: Mapping[str, str]
 ) -> set[str]:
-    """Find explicit writes to operands, including writes through simple views."""
-    aliases = dict(inputs)
-    updated = set()
+    """Find operands that an explicit write can reach through a local view."""
+    aliases = {name: {owner} for name, owner in inputs.items()}
+
+    def sources(value: ast.AST) -> set[str]:
+        match value:
+            case ast.Name():
+                return aliases.get(value.id, set())
+            case ast.Attribute() | ast.Subscript() | ast.Starred():
+                return sources(value.value)
+            case ast.Tuple() | ast.List():
+                return set().union(*map(sources, value.elts))
+            case ast.IfExp():
+                return sources(value.body) | sources(value.orelse)
+            case ast.Call():
+                if _receiver_root_name(value) is None:
+                    return set()  # Explicit deep copy.
+                # A method can return a view of its receiver. A function
+                # such as np.asarray can return a view of an argument.
+                return sources(value.func) or set().union(
+                    *map(sources, value.args),
+                    *(sources(arg.value) for arg in value.keywords),
+                )
+        return set()
+
+    def bindings(target: ast.expr, value: ast.expr) -> dict[str, set[str]]:
+        if isinstance(target, ast.Name):
+            return {target.id: sources(value)}
+        if isinstance(target, ast.Tuple | ast.List):
+            if isinstance(value, ast.Tuple | ast.List) and len(target.elts) == len(
+                value.elts
+            ):
+                return {
+                    name: owners
+                    for lhs, rhs in zip(target.elts, value.elts, strict=True)
+                    for name, owners in bindings(lhs, rhs).items()
+                }
+            return dict.fromkeys(
+                (item.id for item in target.elts if isinstance(item, ast.Name)),
+                sources(value),
+            )
+        return {}
+
+    updated: set[str] = set()
     for statement in statements:
         if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             continue
         for node in ast.walk(statement):
             match node:
+                case ast.Assign(targets=targets, value=value):
+                    pass
+                case (
+                    ast.AnnAssign(target=lhs, value=ast.expr() as value)
+                    | ast.For(target=lhs, iter=value)
+                ):
+                    targets = [lhs]
                 case (
                     ast.AugAssign(target=target) | ast.keyword(arg="out", value=target)
                 ):
-                    pass
+                    updated.update(sources(target))
+                    continue
                 case (
                     ast.Attribute(ctx=ast.Store() | ast.Del())
                     | ast.Subscript(ctx=ast.Store() | ast.Del())
                 ):
-                    target = node
+                    updated.update(sources(node))
+                    continue
                 case _:
                     continue
-            root = _receiver_root_name(target)
-            if root in aliases:
-                updated.add(aliases[root])
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
-            lhs = statement.targets[0]
-            if isinstance(lhs, ast.Name):
-                source = _receiver_root_name(statement.value)
-                if source in aliases:
-                    aliases[lhs.id] = aliases[source]
-                else:
-                    aliases.pop(lhs.id, None)
+            for target in targets:
+                for name, owners in bindings(target, value).items():
+                    # A loop or conditional can also leave the old value in place.
+                    if node is not statement or isinstance(node, ast.For):
+                        owners = owners | aliases.get(name, set())
+                    aliases[name] = owners
     return updated
 
 

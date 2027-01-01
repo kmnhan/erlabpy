@@ -3336,6 +3336,18 @@ def _check_shared_scan_code(spec, scan, expected, clipboard, *, left_step=None) 
         pytest.param("left = left.copy()\nleft.values[:] += 10", False, 1, id="copy"),
         pytest.param("alias = left\nalias.values[:] += 10", True, 1, id="views"),
         pytest.param(
+            "if left.size:\n    view = left.values\n    view[:] += 10",
+            False,
+            1,
+            id="conditional",
+        ),
+        pytest.param(
+            "for view in (left.values[::2], left.values[1::2]):\n    view += 10",
+            False,
+            1,
+            id="loop",
+        ),
+        pytest.param(
             "import numpy as np\nvalues = np.asarray(left)\nvalues[:] += 10",
             False,
             1,
